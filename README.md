@@ -40,7 +40,7 @@ The codebase contains commented fragments related to the **Tox** protocol, but *
 
 ### Build
 ```bash
-git clone https://github.com/MirasakaDrakon/gramium.git
+git clone https://github.com/antikorskiy/gramium.git
 cd gramium
 go mod tidy
 go build -o gramium ./frontend
@@ -48,7 +48,7 @@ go build -o gramium ./frontend
 
 On Windows:
 ```cmd
-git clone https://github.com/MirasakaDrakon/gramium.git
+git clone https://github.com/antikorskiy/gramium.git
 cd gramium
 go mod tidy
 go build -o gramium.exe ./frontend
@@ -58,7 +58,7 @@ The resulting binary `gramium` (or `gramium.exe` on Windows) is ready to run.
 
 You can start without building:
 ```bash
-git clone https://github.com/MirasakaDrakon/gramium.git
+git clone https://github.com/antikorskiy/gramium.git
 cd gramium
 go mod tidy
 go run ./frontend -cli
@@ -246,7 +246,7 @@ See the [LICENSE](LICENSE) file for full details.
 ## 🤝 Contributing & Contact
 
 We welcome suggestions, bug reports, and pull requests.  
-For communication with developers, please use the [Issues](https://github.com/MirasakaDrakon/gramium/issues) section on GitHub.
+For communication with developers, please use the [Issues](https://github.com/antikorskiy/gramium/issues) section on GitHub.
 
 ---
 
