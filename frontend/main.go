@@ -1,34 +1,30 @@
-//package main
-
-//import (
-//    "flag"
-//    "os"
-//    "fmt"
-//)
-
-//func main() {
-//    cliMode := flag.Bool("cli", false, "Run in CLI mode")
-//    proxy := flag.String("proxy", "", "Proxy URL (e.g., socks5://127.0.0.1:1080, http://proxy.example.com:8080)")
-//    flag.Parse()
-
-//    if *cliMode || len(os.Args) > 1 && os.Args[1] == "-cli" {
-//        RunCLI(*proxy)
-//    } else {
-//        // GUI DISABLED!!!
-//        fmt.Println("GUI mode not implemented. Use -cli flag.")
-//        //RunGUI()
-//    }
-//}
-
 package main
 
 import (
-    "flag"
+	"flag"
+	"os"
+
+	"gramium/core"
 )
 
-func main() {
-    proxy := flag.String("proxy", "", "Proxy URL (e.g., socks5://127.0.0.1:1080, http://proxy.example.com:8080)")
-    flag.Parse()
+type options struct {
+	proxy   string
+	dataDir string
+	mode    string
+	plain   bool
+}
 
-    RunCLI(*proxy)
+func main() {
+	proxy := flag.String("proxy", "", "proxy for this run only (save one with /proxy): socks5://, http:// or https://host:port")
+	dataDir := flag.String("data-dir", "", "data directory (default ~/.gramium)")
+	anonymity := flag.Bool("anonymity", false, "relay-only mode through --proxy (for example Tor)")
+	flag.Bool("cli", true, "run in CLI mode (the only mode until the GUI exists)")
+	plain := flag.Bool("plain", false, "line-by-line interface instead of the full-screen one")
+	flag.Parse()
+
+	opts := options{plain: *plain, proxy: *proxy, dataDir: *dataDir, mode: core.ModeSpeed}
+	if *anonymity {
+		opts.mode = core.ModeAnonymity
+	}
+	os.Exit(RunCLI(opts))
 }

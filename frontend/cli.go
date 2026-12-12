@@ -1,915 +1,939 @@
-//IMPORTANT NOTE: TOX SUPPPORT IS DISABLED, BUT DO NOT REMOVE THE COMMENTED CODE FRAGMENTS!!!
+// IMPORTANT NOTE: TOX SUPPPORT IS DISABLED, BUT DO NOT REMOVE THE COMMENTED CODE FRAGMENTS!!!
 package main
 
 import (
-    "bufio"
-    "fmt"
-    "unsafe" 
-    "log"
-    "os"
-    "path/filepath"
-    "strconv"
-    "strings"
-    "syscall"
-    "time"
-    "os/exec"
-    "runtime"
-    "github.com/sirupsen/logrus"
-    "github.com/tyler-smith/go-bip39"
-    "golang.org/x/term"
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
 
-    "gramium/core"
+	"github.com/sirupsen/logrus"
+	"github.com/tyler-smith/go-bip39"
+	"golang.org/x/term"
+
+	"gramium/core"
+	"gramium/internal/safe"
+	"gramium/internal/tui"
 )
 
-func CallClear() {
-    var cmd *exec.Cmd
-    
-    if runtime.GOOS == "windows" {
-        cmd = exec.Command("cmd", "/c", "cls")
-    } else {
-        cmd = exec.Command("clear")
-    }
-    
-    cmd.Stdout = os.Stdout
-    cmd.Run()
-}
+const helpText = `
+  BASIC
+    /help                        show this help
+    /exit                        save and quit
+    /status                      node status
+    /addr                        your direct addresses (share with a peer on the same network)
+    /ip                          public IP and location (asks ip-api.com over plain HTTP)
 
-func SetTitle(title string) {
-    if runtime.GOOS == "windows" {
-        kernel32 := syscall.NewLazyDLL("kernel32.dll")
-        proc := kernel32.NewProc("SetConsoleTitleW")
-        titleUTF16, err := syscall.UTF16PtrFromString(title)
-        if err != nil {
-            _ = exec.Command("cmd", "/c", "title", title).Run()
-            return
-        }
-        proc.Call(uintptr(unsafe.Pointer(titleUTF16)))
-    } else {
-        fmt.Printf("\033]0;%s\007", title)
-    }
-}
+  PROFILE
+    /me                          your ID and profile
+    /setmeta <key> <value>       keys: username, display_name, bio, status
+    /changepass                  change password or login (not for seed phrase)
+    /switch <speed|anonymity>    anonymity needs a proxy
+    /proxy [url|off]             show, add or remove the saved proxy
 
-func RunCLI(proxyURL string) {
-    CallClear()
-    SetTitle("Gramium CLI Client") 
-    fmt.Print(" ██████╗ ██████╗  █████╗ ███╗   ███╗██╗██╗   ██╗███╗   ███╗\n")
-    fmt.Print("██╔════╝ ██╔══██╗██╔══██╗████╗ ████║██║██║   ██║████╗ ████║\n")
-    fmt.Print("██║  ███╗██████╔╝███████║██╔████╔██║██║██║   ██║██╔████╔██║\n")
-    fmt.Print("██║   ██║██╔══██╗██╔══██║██║╚██╔╝██║██║██║   ██║██║╚██╔╝██║\n")
-    fmt.Print("╚██████╔╝██║  ██║██║  ██║██║ ╚═╝ ██║██║╚██████╔╝██║ ╚═╝ ██║\n")
-    fmt.Print(" ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝ ╚═════╝ ╚═╝     ╚═╝\n")
-    fmt.Print("                The decentralized network                  \n")
-    fmt.Print("\n")
-    fmt.Print("[INFO] WARNING! Compile the program from the official source code; we do not recommend using binaries compiled by others, as this could compromise your privacy or harm your system.\n")                                                       
-    home, err := os.UserHomeDir()
-    if err != nil {
-        fmt.Printf("[WARN] Failed to retrieve home directory: %v\n", err)
-        home = "."
-    }
-    logDir := filepath.Join(home, ".gramium")
-    if err := os.MkdirAll(logDir, 0700); err != nil {
-        fmt.Printf("[WARN] Failed to create log folder: %v\n", err)
-    } else {
-        logPath := filepath.Join(logDir, "gramium.log")
-        logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
-        if err != nil {
-            fmt.Printf("[WARN] Failed to open log file: %v\n", err)
-        } else {
-            logrus.SetOutput(logFile)
-            logrus.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
-            log.SetOutput(logFile)
-        }
-    }
+  CONTACTS
+    /add <name> <id> [id2]       id: peer ID, gramium:ID or /ip4/.../p2p/ID
+    /list                        contacts and unknown senders
+    /whois <name|id>             details
+    /remove <name|id>            delete contact and history
+    /block <name|id>             ignore a peer
+    /unblock <name|id>
 
-    dbPath := filepath.Join(home, ".gramium", "encrypted-gramium.db")
-    os.MkdirAll(filepath.Join(home, ".gramium"), 0700)
+  MESSAGES
+    /send <name|id> <text>       send; queued and retried while the peer is offline
+    /history <name|id> [n]       last n messages (default 20)
+    /verify                      check history integrity
 
-    var isNewDB bool
-    if _, err := os.Stat(dbPath); err != nil {
-        isNewDB = true
-    }
-
-    authManager := core.NewAuthManager(dbPath)
-    var password string
-    var meta *core.PeerMeta
-
-    meta = &core.PeerMeta{
-        ClientName:    "Gramium-Genesis-CLI",
-        ClientVersion: "1.0.0",
-        Status:        "online",
-    }
-
-    fd := int(syscall.Stdin)
-    origState, err := term.GetState(fd)
-    if err != nil {
-        origState = nil
-    }
-    if isNewDB {
-        fmt.Println("[AUTH] Welcome to Gramium!")
-        fmt.Print("Enter your username (account meta): ")
-        scanner := bufio.NewScanner(os.Stdin)
-        scanner.Scan()
-        username := strings.TrimSpace(scanner.Text())
-        if username == "" {
-            username = "user"
-        }
-        meta.Username = username
-        fmt.Println("\nWARNING! If you forget your password, username, or any other authentication details, you will not be able to recover your account!")
-        fmt.Println("\nSelect an authentication method:")
-        fmt.Println("  1. Master key (password)")
-        fmt.Println("  2. Login + password")
-        fmt.Println("  3. Seed phrase (BIP-39, 12 words)")
-        fmt.Print("Your choice (1-3): ")
-        scanner.Scan()
-        methodStr := strings.TrimSpace(scanner.Text())
-        method, _ := strconv.Atoi(methodStr)
-        if method < 1 || method > 4 {
-            method = 1
-        }
-
-        switch method {
-        case 1:
-            fmt.Print("Create a master key (password): ")
-            pw1, _ := term.ReadPassword(int(syscall.Stdin))
-            fmt.Println()
-            fmt.Print("Repeat the master key: ")
-            pw2, _ := term.ReadPassword(int(syscall.Stdin))
-            fmt.Println()
-            if string(pw1) != string(pw2) {
-                fmt.Println("[ERROR] Passwords do not match!")
-                os.Exit(1)
-            }
-            password = string(pw1)
-
-        case 2:
-            fmt.Print("Enter a login(this can be anything, an email address, a phone number, etc): ")
-            scanner.Scan()
-            login := strings.TrimSpace(scanner.Text())
-            if login == "" {
-                login = "user"
-            }
-            fmt.Print("Enter password: ")
-            pw1, _ := term.ReadPassword(int(syscall.Stdin))
-            fmt.Println()
-            fmt.Print("Repeat the password: ")
-            pw2, _ := term.ReadPassword(int(syscall.Stdin))
-            fmt.Println()
-            if string(pw1) != string(pw2) {
-                fmt.Println("[ERROR] Passwords do not match!")
-                os.Exit(1)
-            }
-            password = login + ";" + string(pw1)
-
-        case 3:
-            entropy, _ := bip39.NewEntropy(128)
-            mnemonic, _ := bip39.NewMnemonic(entropy)
-            fmt.Println("\nYour seed phrase (keep it safe):")
-            fmt.Println("============================================")
-            fmt.Println(mnemonic)
-            fmt.Println("============================================")
-            fmt.Print("\nPress Enter to continue...")
-            scanner.Scan()
-            password = mnemonic
-        }
-
-        if err := authManager.CreateDatabase(password, meta, method); err != nil {
-            fmt.Printf("[ERROR] Database creation failed: %v\n", err)
-            os.Exit(1)
-        }
-
-    } else {
-        method, err := authManager.LoadAuthMeta()
-        if err != nil {
-            fmt.Printf("[ERROR] Failed to load authentication method: %v\n", err)
-            os.Exit(1)
-        }
-
-        scanner := bufio.NewScanner(os.Stdin)
-
-        switch method {
-        case 1:
-            fmt.Print("[AUTH] Enter master key: ")
-            pw, _ := term.ReadPassword(int(syscall.Stdin))
-            fmt.Println()
-            password = string(pw)
-
-        case 2:
-            fmt.Print("[AUTH] Enter login(auth): ")
-            scanner.Scan()
-            login := strings.TrimSpace(scanner.Text())
-            fmt.Print("[AUTH] Enter password: ")
-            pw, _ := term.ReadPassword(int(syscall.Stdin))
-            fmt.Println()
-            password = login + ";" + string(pw)
-
-        case 3:
-            fmt.Print("[AUTH] Enter seed phrase (12 words): ")
-            scanner.Scan()
-            password = strings.TrimSpace(scanner.Text())
-        }
-    }
-
-    if origState != nil {
-        if err := term.Restore(fd, origState); err != nil {
-        }
-    }   
-
-    if runtime.GOOS == "windows" {
-        _ = exec.Command("mode", "con:", "echo=on").Run()
-    } else {
-        _ = exec.Command("stty", "echo").Run()
-    }   
-
-    fmt.Print("\033[?25h")
-
-    CallClear()
-
-    fmt.Print(" ██████╗ ██████╗  █████╗ ███╗   ███╗██╗██╗   ██╗███╗   ███╗\n")
-    fmt.Print("██╔════╝ ██╔══██╗██╔══██╗████╗ ████║██║██║   ██║████╗ ████║\n")
-    fmt.Print("██║  ███╗██████╔╝███████║██╔████╔██║██║██║   ██║██╔████╔██║\n")
-    fmt.Print("██║   ██║██╔══██╗██╔══██║██║╚██╔╝██║██║██║   ██║██║╚██╔╝██║\n")
-    fmt.Print("╚██████╔╝██║  ██║██║  ██║██║ ╚═╝ ██║██║╚██████╔╝██║ ╚═╝ ██║\n")
-    fmt.Print(" ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝ ╚═════╝ ╚═╝     ╚═╝\n")
-    fmt.Print("\n")
-
-    cfg := &core.Config{
-        Mode:     "speed",
-        DBPath:   dbPath,
-        ProxyURL: proxyURL,
-    }
-    if len(os.Args) > 1 && os.Args[1] == "--anonymity" {
-        cfg.Mode = "anonymity"
-    }
-
-    node, err := core.NewNode(cfg, password, meta)
-    if err != nil {
-        fmt.Printf("[ERROR] Startup failed: %v\n", err)
-        os.Exit(1)
-    }
-    password = ""
-    node.Start()
-    defer node.Stop()
-
-    fmt.Println("\n[INFO] Enter a command (/help for list)")
-    scanner := bufio.NewScanner(os.Stdin)
-
-    for {
-        fmt.Print("> ")
-        if !scanner.Scan() {
-            break
-        }
-        input := strings.TrimSpace(scanner.Text())
-        if input == "" {
-            continue
-        }
-        fields := strings.Fields(input)
-        if len(fields) == 0 {
-            continue
-        }
-        cmd := fields[0]
-
-        switch cmd {
-        case "/help":
-            fmt.Println(`
-╔═══════════════════════════════════════════════════════════════════════════════╗
-║                         G R A M I U M   C L I   —   Help                      ║
-╚═══════════════════════════════════════════════════════════════════════════════╝
-
-  BASIC COMMANDS
-  ───────────────
-    /help                     – show this help
-    /exit                     – quit the application
-
-  PROFILE & SETTINGS
-  ──────────────────
-    /me                       – display your Gramium peer ID and all metadata
-    /setmeta <key> <value>    – update a metadata field.
-                                Keys: username, display_name, bio, status
-                                Example: /setmeta status "away"
-    /changepass               – change your master password (methods 1 and 2 only)
-    /switch <mode>            – switch network mode: speed or anonymity.
-                                Affects libp2p NAT, relay and hole punching.
-
-    /status                   – show node status (peer ID, bootstrap connections, etc.)
-    /verify                   – verify integrity of message history (blockchain-like)
-
-  CONTACT MANAGEMENT
-  ──────────────────
-    /add <name> <id1> [id2]  – add a contact.
-                                Each ID can be prefixed with:
-                                  gramium:  – for libp2p Peer ID (base58)
-                                  tox:      – for Tox ID (hexadecimal) – currently disabled
-                                If no prefix is given, ID is assumed to be gramium.
-                                Examples:
-                                  /add Alice gramium:12D3KooW...
-                                  /add Bob 12D3KooW...                (gramium assumed)
-                                  /add Charlie gramium:... tox:...
-    /list                     – show all contacts with names, statuses and IDs
-    /whois <name_or_id>       – show detailed info for a contact
-    /remove <name_or_id>      – delete a contact and all message history
-
-  MESSAGING
-  ──────────
-    /send <to> <message>      – send a message via Gramium protocol.
-                                <to> can be a contact name, Peer ID, or full gramium:ID.
-                                Example: /send Alice "Hello, world!"
-    /history <contact> [n]    – show last n messages (default 20) with a contact
-
-  BOOTSTRAP NODES
-  ────────────────
-    /bootstrap list          – show all configured bootstrap peers
-    /bootstrap add <addr>    – add a new bootstrap peer (multiaddress)
-    /bootstrap remove <addr> – remove a bootstrap peer
+  BOOTSTRAP
+    /bootstrap list|add|remove [multiaddr]
 
   DANGEROUS
-  ──────────
-    /purge                    – DELETE ALL DATA: contacts, messages, keys, encrypted DB.
-                                Requires password confirmation and exits after completion.
-    /decryptdb                 – decrypt the database and save as plain SQLite file
-                                to ~/.gramium/decrypted/gramium.db (password required)
-    /ip                       – show your public IP with detailed geolocation
-                                (country, region, city, coordinates, ISP, AS, TZ)
-                                If a proxy is active, the IP of the exit node is shown.
+    /decryptdb                   write an UNENCRYPTED copy of the database
+    /purge                       delete all data
+`
 
-╔═══════════════════════════════════════════════════════════════════════════════╗
-║  NOTES                                                                        ║
-╠═══════════════════════════════════════════════════════════════════════════════╣
-║  • Gramium Peer ID is a base58 string like 12D3KooW...                        ║
-║  • Tox support is currently disabled (code fragments remain).                 ║
-║  • Proxy support: launch with --proxy=socks5://127.0.0.1:1080 or              ║
-║    --proxy=http://proxy.example.com:8080. All network traffic (including      ║
-║    /ip queries) will go through the proxy.                                    ║
-║  • All metadata changes are saved to ~/.gramium/meta.json and encrypted DB.   ║
-║  • Commands can be used with or without the '/' prefix (but /help requires    ║
-║    the slash).                                                                ║
-║  • For more details, check the source code or project documentation.          ║
-╚═══════════════════════════════════════════════════════════════════════════════╝
-`)
+type cli struct {
+	in      *bufio.Reader
+	out     sync.Mutex
+	node    *core.Node
+	auth    *core.AuthManager
+	logFile *os.File
+	color   bool
+	con     tui.Console // the plain terminal at login, then the TUI
+	app     atomic.Pointer[tui.App]
+	purged  bool
+}
 
-        case "/me":
-            ids := node.GetIDs()
-            fmt.Printf("[ID] Gramium: %s\n", ids["gramium"])
+var prefixStyles = []struct {
+	prefix string
+	style  tui.Style
+}{
+	{"[OK]", tui.Good}, {"[ERROR]", tui.Bad}, {"[WARN", tui.Warn}, {"[QUEUED]", tui.Warn},
+	{"[INFO]", tui.Info}, {"[AUTH]", tui.Info}, {"[START]", tui.Info}, {"[ID]", tui.Info},
+}
 
-            //TOX DISABLED!!!
-            //
-            //if toxID, ok := ids["tox"]; ok {
-            //    fmt.Printf("[TOX] Tox ID: %s\n", toxID)
-            //} else {
-            //    fmt.Println("[TOX] Tox is not running")
-            //}
-            //
-            //TOX DISABLED!!!
+func styleOf(text string) tui.Style {
+	text = strings.TrimSpace(text)
+	for _, p := range prefixStyles {
+		if strings.HasPrefix(text, p.prefix) {
+			return p.style
+		}
+	}
+	return tui.Plain
+}
 
-            m := node.GetMyMeta()
-            fmt.Printf("[USER] Username: %s\n", m.Username)
-            if m.DisplayName != "" {
-                fmt.Printf("[DISPLAY] Display name: %s\n", m.DisplayName)
-            }
-            if m.Bio != "" {
-                fmt.Printf("[BIO] Bio: %s\n", m.Bio)
-            }
-            fmt.Printf("[STATUS] Status: %s\n", m.Status)
-            fmt.Printf("[CLIENT] Client: %s v%s\n", m.ClientName, m.ClientVersion)
+func (c *cli) printf(format string, args ...any) {
+	text := fmt.Sprintf(format, args...)
+	c.con.Print(styleOf(text), text)
+}
 
-        case "/setmeta":
-            if len(fields) < 3 {
-                fmt.Println("[ERROR] Usage: /setmeta <key> <value>")
-                continue
-            }
-            key := fields[1]
-            value := strings.Join(fields[2:], " ")
-            m := node.GetMyMeta()
-            switch key {
-            case "username":
-                m.Username = value
-            case "display_name":
-                m.DisplayName = value
-            case "bio":
-                m.Bio = value
-            case "status":
-                m.Status = value
-            default:
-                fmt.Println("[ERROR] Allowed keys: username, display_name, bio, status")
-                continue
-            }
-            node.SetMyMeta(m)
-            if err := node.SaveMyMeta(m); err != nil { // <-- сохраняем в БД
-                fmt.Printf("[ERROR] Failed to save metadata to DB: %v\n", err)
-            } else {
-                fmt.Println("[OK] Metadata updated")
-            }
+func (c *cli) println(args ...any) {
+	text := fmt.Sprintln(args...)
+	c.con.Print(styleOf(text), text)
+}
 
-        case "/bootstrap":
-            if len(fields) < 2 {
-                fmt.Println("[ERROR] Usage: /bootstrap <list|add|remove> [address]")
-                continue
-            }
-            subcmd := fields[1]
-            switch subcmd {
-            case "list":
-                peers, err := node.ListBootstrapPeers()
-                if err != nil {
-                    fmt.Printf("[ERROR] Failed to list bootstrap peers: %v\n", err)
-                    continue
-                }
-                if len(peers) == 0 {
-                    fmt.Println("[INFO] No bootstrap peers configured")
-                } else {
-                    fmt.Println("[BOOTSTRAP] Peers:")
-                    for i, p := range peers {
-                        fmt.Printf("  %d. %s\n", i+1, p)
-                    }
-                }
-            case "add":
-                if len(fields) < 3 {
-                    fmt.Println("[ERROR] Usage: /bootstrap add <multiaddr>")
-                    continue
-                }
-                addr := fields[2]
-                if err := node.AddBootstrapPeer(addr); err != nil {
-                    fmt.Printf("[ERROR] Failed to add bootstrap peer: %v\n", err)
-                } else {
-                    fmt.Println("[OK] Bootstrap peer added")
-                }
-            case "remove":
-                if len(fields) < 3 {
-                    fmt.Println("[ERROR] Usage: /bootstrap remove <multiaddr>")
-                    continue
-                }
-                addr := fields[2]
-                if err := node.RemoveBootstrapPeer(addr); err != nil {
-                    fmt.Printf("[ERROR] Failed to remove bootstrap peer: %v\n", err)
-                } else {
-                    fmt.Println("[OK] Bootstrap peer removed")
-                }
-            default:
-                fmt.Println("[ERROR] Unknown bootstrap subcommand. Use list, add, remove")
-            }
+var ansi = map[tui.Style]string{tui.Info: "36", tui.Good: "32", tui.Warn: "33", tui.Bad: "31", tui.Dim: "2"}
 
-        case "/changepass":
-            method, err := node.AuthManager.LoadAuthMeta()
-            if err != nil {
-                fmt.Println("[ERROR] Failed to determine authentication method")
-                continue
-            }
-            if method != 1 && method != 2 {
-                fmt.Println("[ERROR] Password change is only allowed for method 1 (master key) and method 2 (username+password)")
-                continue
-            }
+// plainConsole is the line-by-line interface used for login and with --plain.
+type plainConsole struct{ c *cli }
 
-            fmt.Print("[AUTH] Current password: ")
-            oldPw, _ := term.ReadPassword(int(syscall.Stdin))
-            fmt.Println()
-            fmt.Print("[AUTH] New password: ")
-            newPw, _ := term.ReadPassword(int(syscall.Stdin))
-            fmt.Println()
-            fmt.Print("[AUTH] Repeat new password: ")
-            confirmPw, _ := term.ReadPassword(int(syscall.Stdin))
-            fmt.Println()
-            if string(newPw) != string(confirmPw) {
-                fmt.Println("[ERROR] Passwords do not match")
-                continue
-            }
-            if err := node.AuthManager.ChangePassword(string(oldPw), string(newPw)); err != nil {
-                fmt.Printf("[ERROR] Password change failed: %v\n", err)
-            } else {
-                fmt.Println("[OK] Password changed successfully")
-            }
+func (p plainConsole) Print(style tui.Style, text string) {
+	text = strings.TrimRight(text, "\n")
+	if code := ansi[style]; code != "" && p.c.color {
+		text = "\033[" + code + "m" + text + "\033[0m"
+	}
+	fmt.Println(text)
+}
 
-        case "/switch":
-            if len(fields) < 2 {
-                fmt.Println("[ERROR] Specify mode: speed or anonymity")
-                continue
-            }
-            mode := fields[1]
-            if mode != "speed" && mode != "anonymity" {
-                fmt.Println("[ERROR] Mode must be speed or anonymity")
-                continue
-            }
-            if err := node.SwitchMode(mode); err != nil {
-                fmt.Printf("[ERROR] Switch failed: %v\n", err)
-            } else {
-                fmt.Printf("[OK] Switched to mode: %s\n", mode)
-            }
+func (p plainConsole) Ask(prompt string, secret bool) (string, error) {
+	if secret {
+		return p.c.readSecret(prompt + " ")
+	}
+	return p.c.readLine(prompt + " ")
+}
 
-        case "/add":
-            if len(fields) < 3 {
-                fmt.Println("[ERROR] Usage: /add <name> <id1> [id2]")
-                fmt.Println("  Each id can have prefix 'gramium:' or 'tox:'")
-                continue
-            }
-            name := fields[1]
-            var peerID, toxID string        
+func clearScreen() {
+	fmt.Print("\033[2J\033[3J\033[H") // 3J also drops scrollback with secrets
+}
 
-            parseID := func(s string) (string, string) {
-                if strings.HasPrefix(s, "gramium:") {
-                    return strings.TrimPrefix(s, "gramium:"), "gramium"
-                }
-                if strings.HasPrefix(s, "tox:") {
-                    return strings.TrimPrefix(s, "tox:"), "tox"
-                }
-                return s, "gramium"
-            }       
+func banner(color bool) {
+	if color {
+		fmt.Print("\033[36m")
+		defer fmt.Print("\033[0m")
+	}
+	fmt.Print(" ██████╗ ██████╗  █████╗ ███╗   ███╗██╗██╗   ██╗███╗   ███╗\n")
+	fmt.Print("██╔════╝ ██╔══██╗██╔══██╗████╗ ████║██║██║   ██║████╗ ████║\n")
+	fmt.Print("██║  ███╗██████╔╝███████║██╔████╔██║██║██║   ██║██╔████╔██║\n")
+	fmt.Print("██║   ██║██╔══██╗██╔══██║██║╚██╔╝██║██║██║   ██║██║╚██╔╝██║\n")
+	fmt.Print("╚██████╔╝██║  ██║██║  ██║██║ ╚═╝ ██║██║╚██████╔╝██║ ╚═╝ ██║\n")
+	fmt.Print(" ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝ ╚═════╝ ╚═╝     ╚═╝\n")
+	fmt.Print("                The decentralized network                  \n\n")
+}
 
-            id1, typ1 := parseID(fields[2])
-            if typ1 == "gramium" {
-                peerID = id1
-            } else {
-                toxID = id1
-            }       
+// clean makes untrusted text safe for the terminal.
+func clean(s string) string {
+	return safe.Text(s, core.MaxMessageSize)
+}
 
-            if len(fields) >= 4 {
-                id2, typ2 := parseID(fields[3])
-                if typ2 == "gramium" {
-                    if peerID != "" {
-                        fmt.Println("[WARN] Already have a gramium ID, overwriting")
-                    }
-                    peerID = id2
-                } else {
-                    if toxID != "" {
-                        fmt.Println("[WARN] Already have a tox ID, overwriting")
-                    }
-                    toxID = id2
-                }
-            }       
+func (c *cli) readLine(prompt string) (string, error) {
+	fmt.Print(prompt)
+	line, err := c.in.ReadString('\n')
+	if err != nil && (line == "" || !errors.Is(err, io.EOF)) {
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
+}
 
-            if err := node.AddContact(name, peerID, toxID); err != nil {
-                fmt.Printf("[ERROR] Failed to add contact: %v\n", err)
-            } else {
-                fmt.Printf("[OK] Contact added: %s\n", name)
-            }
+func (c *cli) readSecret(prompt string) (string, error) {
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) || c.in.Buffered() > 0 {
+		return c.readLine(prompt)
+	}
+	fmt.Print(prompt)
+	secret, err := term.ReadPassword(fd)
+	fmt.Println()
+	return string(secret), err
+}
 
-        case "/list":
-            contacts, err := node.ListContacts()
-            if err != nil {
-                fmt.Printf("[ERROR] Failed to get contact list: %v\n", err)
-                continue
-            }
-            if len(contacts) == 0 {
-                fmt.Println("[INFO] No contacts")
-            } else {
-                fmt.Println("[LIST] Contacts:")
-                for _, c := range contacts {
-                    fmt.Println("  -", c)
-                }
-            }
+// credentials asks for the existing secret in the form the database was encrypted with.
+func (c *cli) credentials(method int) (password, login string, err error) {
+	switch method {
+	case core.MethodPassword:
+		password, err = c.con.Ask("[AUTH] Enter master key: ", true)
+	case core.MethodLoginPassword:
+		if login, err = c.con.Ask("[AUTH] Enter login: ", false); err != nil {
+			return "", "", err
+		}
+		var pw string
+		pw, err = c.con.Ask("[AUTH] Enter password: ", true)
+		password = login + ";" + pw
+	case core.MethodSeed:
+		var phrase string
+		phrase, err = c.con.Ask("[AUTH] Enter seed phrase (12 words): ", true)
+		password = strings.ToLower(strings.Join(strings.Fields(phrase), " "))
+	default: // 4: created by a bug in older builds with an empty password
+		c.println("[WARNING] This database has an EMPTY password. Set one now with /changepass.")
+	}
+	return password, login, err
+}
 
-        case "/whois":
-            if len(fields) < 2 {
-                fmt.Println("[ERROR] Usage: /whois <name_or_peerid>")
-                continue
-            }
-            name := fields[1]
-            m, err := node.GetContactMeta(name)
-            if err != nil {
-                fmt.Printf("[ERROR] Contact not found or no metadata: %v\n", err)
-                continue
-            }
-            fmt.Printf("[USER] Username: %s\n", m.Username)
-            if m.DisplayName != "" {
-                fmt.Printf("[DISPLAY] Display name: %s\n", m.DisplayName)
-            }
-            if m.Bio != "" {
-                fmt.Printf("[BIO] Bio: %s\n", m.Bio)
-            }
-            if m.AvatarHash != "" {
-                fmt.Printf("[AVATAR] Avatar hash: %s\n", m.AvatarHash)
-            }
-            fmt.Printf("[STATUS] Status: %s\n", m.Status)
-            fmt.Printf("[CLIENT] Client: %s v%s", m.ClientName, m.ClientVersion)
-            if m.ClientOS != "" {
-                fmt.Printf(" (%s)", m.ClientOS)
-            }
-            fmt.Println()
-            if len(m.Features) > 0 {
-                fmt.Printf("[FEATURES] Features: %v\n", m.Features)
-            }
+func (c *cli) newPassword(prompt string) (string, error) {
+	for {
+		first, err := c.con.Ask(prompt, true)
+		if err != nil {
+			return "", err
+		}
+		if len(first) < core.MinPasswordLength {
+			c.printf("[ERROR] Use at least %d characters\n", core.MinPasswordLength)
+			continue
+		}
+		second, err := c.con.Ask("Repeat: ", true)
+		if err != nil {
+			return "", err
+		}
+		if first == second {
+			return first, nil
+		}
+		c.println("[ERROR] Passwords do not match")
+	}
+}
 
-        case "/send":
-            //TOX DISABLED!!!
-            //
-            //if len(fields) < 4 {
-            //
-            //TOX DISABLED!!!
+func (c *cli) create() (string, error) {
+	c.println("[AUTH] Welcome to Gramium!")
+	username, err := c.con.Ask("Enter your username (visible to peers you write to): ", false)
+	if err != nil {
+		return "", err
+	}
+	username = safe.Text(username, 64)
+	if username == "" {
+		username = "user"
+	}
+	c.println("\nWARNING! If you forget your authentication details, the account cannot be recovered.")
+	c.println("\n  1. Master key (password)\n  2. Login + password\n  3. Seed phrase (BIP-39, 12 words)")
+	method := 0
+	for method < core.MethodPassword || method > core.MethodSeed {
+		answer, err := c.con.Ask("Your choice (1-3): ", false)
+		if err != nil {
+			return "", err
+		}
+		method, _ = strconv.Atoi(answer)
+	}
 
-            if len(fields) < 3 {
-                fmt.Println("[ERROR] Usage: /send <to> <message>")
-                continue
-            }
+	var password string
+	switch method {
+	case core.MethodPassword:
+		password, err = c.newPassword("Create a master key: ")
+	case core.MethodLoginPassword:
+		var login, pw string
+		if login, err = c.con.Ask("Enter a login (email, phone, anything): ", false); err != nil {
+			return "", err
+		}
+		pw, err = c.newPassword("Enter password: ")
+		password = login + ";" + pw
+	case core.MethodSeed:
+		entropy, entropyErr := bip39.NewEntropy(128)
+		if entropyErr != nil {
+			return "", entropyErr
+		}
+		if password, err = bip39.NewMnemonic(entropy); err != nil {
+			return "", err
+		}
+		c.printf("\nYour seed phrase (write it down):\n\n    %s\n\n", password)
+		_, err = c.con.Ask("Press Enter to continue (the screen will be cleared)...", false)
+	}
+	if err != nil {
+		return "", err
+	}
+	meta := &core.PeerMeta{Username: username, ClientName: "Gramium-Genesis-CLI", ClientVersion: "1.1.0", Status: "online"}
+	if err := c.auth.CreateDatabase(password, meta, method); err != nil {
+		return "", err
+	}
+	return password, nil
+}
 
-            //TOX DISABLED!!!
-            //
-            //protocol := fields[1]
-            //to := fields[2]
-            //
-            //TOX DISABLED!!!
+func (c *cli) onEvent(e core.Event) {
+	if e.Kind == core.EventWarning {
+		logrus.Warn(e.Text)
+	}
+	label := clean(e.Contact.Label())
+	var style tui.Style
+	var line string
+	switch e.Kind {
+	case core.EventMessage:
+		style, line = tui.Info, fmt.Sprintf("[MESSAGE] [%s] %s", label, clean(e.Message.Text))
+	case core.EventDelivered:
+		style, line = tui.Good, "[OK] Queued message to "+label+" was sent"
+	case core.EventFailed:
+		style, line = tui.Bad, "[ERROR] Gave up on a queued message to "+label
+	case core.EventWarning:
+		style, line = tui.Warn, "[WARNING] "+clean(e.Text)
+	}
+	if app := c.app.Load(); app != nil {
+		switch {
+		case e.Kind == core.EventMessage:
+			app.Incoming(e.Contact.PeerID, true)
+			if e.Contact.Name == "" {
+				app.Print(tui.Warn, "Message from "+label+". Save: /add <name> "+e.Contact.PeerID)
+			}
+		case e.Kind == core.EventWarning:
+			app.Print(style, line)
+		default:
+			app.Incoming(e.Contact.PeerID, false)
+			app.Print(style, line)
+		}
+		return
+	}
+	c.out.Lock()
+	defer c.out.Unlock()
+	fmt.Println()
+	plainConsole{c}.Print(style, line)
+	fmt.Print("> ")
+}
 
-            to := fields[1]
+// The methods below let the TUI drive the application.
 
-            //TOX DISABLED!!!
-            //
-            //message := strings.Join(fields[3:], " ")
-            //
-            //TOX DISABLED!!!
+func (c *cli) Contacts() ([]tui.Contact, error) {
+	contacts, err := c.node.Contacts()
+	if err != nil {
+		return nil, err
+	}
+	var out []tui.Contact
+	for _, k := range contacts {
+		if k.PeerID != "" {
+			out = append(out, tui.Contact{ID: k.PeerID, Name: k.Label(), Unknown: k.Name == "", Blocked: k.Blocked})
+		}
+	}
+	return out, nil
+}
 
-            message := strings.Join(fields[2:], " ")
+func (c *cli) History(id string) ([]tui.Message, error) {
+	messages, err := c.node.History(id, 500)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tui.Message, len(messages))
+	for i, m := range messages {
+		out[i] = tui.Message{Outgoing: m.Outgoing, Text: m.Text, Time: m.Time, Mark: marks[m.State]}
+	}
+	return out, nil
+}
 
-            //TOX DISABLED!!!
-            //
-            //if protocol != "gramium" && protocol != "tox" {
-            //    fmt.Println("[ERROR] Protocol must be gramium or tox")
-            //    continue
-            //}
-            //if err := node.SendMessage(to, []byte(message), protocol); err != nil {
-            //
-            //TOX DISABLED!!!
+func (c *cli) Status() []string {
+	s := c.node.GetStatus()
+	route := "direct"
+	if c.node.Proxy() != "" {
+		route = "proxy"
+	}
+	return []string{c.node.GetMyMeta().Username, s.Mode, route, fmt.Sprintf("%d peers", s.ConnectedPeers)}
+}
 
-            if err := node.SendMessage(to, []byte(message), "gramium"); err != nil {
-                fmt.Printf("[ERROR] Send failed: %v\n", err)
-            } else {
-                //TOX DISABLED!!!
-                //
-                //fmt.Printf("[OK] Message sent via %s\n", protocol)
-                //
-                //TOX DISABLED!!!
+func (c *cli) Send(id, text string) error {
+	return c.node.QueueMessage(id, text)
+}
 
-                fmt.Println("[OK] Message sent")
-            }
+func (c *cli) Command(line string, _ tui.Console) (bool, error) {
+	cmd, rest := cut(line)
+	if cmd == "/exit" {
+		return true, nil
+	}
+	return c.run(cmd, rest)
+}
 
-        case "/ip":
-            info, err := node.GetIPInfo()
-            if err != nil {
-                fmt.Printf("[ERROR] Failed to get IP info: %v\n", err)
-                continue
-            }       
+var marks = map[core.MessageState]string{core.StatePending: "queued", core.StateFailed: "failed", core.StateSent: "unconfirmed"}
 
-            locParts := []string{}
-            if info.Country != "" {
-                locParts = append(locParts, info.Country)
-            }
-            if info.CountryCode != "" {
-                locParts = append(locParts, info.CountryCode)
-            }
-            if info.RegionName != "" {
-                locParts = append(locParts, info.RegionName)
-            }
-            if info.Region != "" {
-                locParts = append(locParts, info.Region)
-            }
-            if info.City != "" {
-                locParts = append(locParts, info.City)
-            }
-            locationStr := strings.Join(locParts, "/")      
+// RunCLI returns the process exit code.
+func RunCLI(opts options) int {
+	interactive := term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+	restoreConsole, vtErr := tui.EnableVT()
+	defer restoreConsole()
+	ansiOK := interactive && vtErr == nil
+	color := ansiOK && os.Getenv("NO_COLOR") == ""
+	if ansiOK {
+		fmt.Print("\033]0;Gramium\007") // window title
+		clearScreen()
+	}
+	banner(color)
+	fmt.Println("[INFO] Compile Gramium from the official source; do not run binaries built by others.")
 
-            output := fmt.Sprintf("Your IP is: %s", info.Query)
-            if locationStr != "" {
-                output += fmt.Sprintf(" (%s", locationStr)
-                if info.Lat != 0 || info.Lon != 0 {
-                    output += fmt.Sprintf(" - %.4f,%.4f", info.Lat, info.Lon)
-                }
-                output += ")"
-            }       
+	dir := opts.dataDir
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			fmt.Printf("[ERROR] No home directory, use --data-dir: %v\n", err)
+			return 1
+		}
+		dir = filepath.Join(home, ".gramium")
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		fmt.Printf("[ERROR] Failed to create data directory: %v\n", err)
+		return 1
+	}
+	dbPath := filepath.Join(dir, "encrypted-gramium.db")
+	c := &cli{in: bufio.NewReader(os.Stdin), auth: core.NewAuthManager(dbPath), color: color}
+	c.con = plainConsole{c}
 
-            details := []string{}
-            if info.Timezone != "" {
-                details = append(details, fmt.Sprintf("TZ: %s", info.Timezone))
-            }
-            if info.Isp != "" {
-                details = append(details, fmt.Sprintf("ISP: %s", info.Isp))
-            }
-            if info.Org != "" && info.Org != info.Isp {
-                details = append(details, fmt.Sprintf("Org: %s", info.Org))
-            }
-            if info.As != "" {
-                details = append(details, fmt.Sprintf("AS/ASN: %s", info.As))
-            }
-            if len(details) > 0 {
-                output += " ; " + strings.Join(details, " ; ")
-            }       
+	// Save and remove the plaintext working copy on Ctrl+C, kill or terminal close.
+	var running atomic.Pointer[core.Node]
+	state, stateErr := term.GetState(int(os.Stdin.Fd()))
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		<-signals
+		// The TUI restores the terminal and saves on its own way out.
+		if app := c.app.Load(); app != nil {
+			app.Close()
+			<-signals // a second signal forces the exit below
+		}
+		if stateErr == nil {
+			term.Restore(int(os.Stdin.Fd()), state)
+		}
+		var err error
+		if n := running.Load(); n != nil {
+			err = n.Stop()
+		} else {
+			err = c.auth.CloseDatabase()
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "\n[ERROR] Failed to save: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}()
 
-            if node.Cfg.ProxyURL != "" {
-                output += " ; [PROXY]"
-            }       
+	if err := c.auth.Lock(); err != nil {
+		fmt.Printf("[ERROR] %v\n", err)
+		return 1
+	}
+	defer c.auth.CloseDatabase()
 
-            fmt.Println("[IP]", output)
+	if f, err := os.OpenFile(filepath.Join(dir, "gramium.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err != nil {
+		fmt.Printf("[WARN] Failed to open log file: %v\n", err)
+	} else {
+		c.logFile = f
+		logrus.SetOutput(f)
+		logrus.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
+		log.SetOutput(f)
+	}
 
-        case "/status":
-            info := node.GetStatus()
-            fmt.Println("=== NODE STATUS ===")
-            fmt.Printf("Peer ID:      %s\n", info.PeerID)
-            fmt.Printf("Mode:         %s\n", info.Mode)
-            fmt.Printf("DHT running:  %v\n", info.DHTStarted)
-            fmt.Printf("Contacts:     %d\n", info.ContactsCount)
-            fmt.Printf("Bootstrap peers: %d total, %d connected, %d failed\n",
-                info.BootstrapTotal, info.BootstrapOK, info.BootstrapFailed)
-            if len(info.ConnectedAddrs) > 0 {
-                fmt.Println("  Connected:")
-                for _, addr := range info.ConnectedAddrs {
-                    fmt.Printf("    [ONLINE] %s\n", addr)
-                }
-            }
-            if len(info.FailedAddrs) > 0 {
-                fmt.Println("  Failed:")
-                for _, addr := range info.FailedAddrs {
-                    fmt.Printf("    [OFFLINE] %s\n", addr)
-                }
-            }
+	var password string
+	_, err := os.Stat(dbPath)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		password, err = c.create()
+	case err == nil:
+		var method int
+		if method, err = c.auth.LoadAuthMeta(); err == nil {
+			password, _, err = c.credentials(method)
+		}
+	}
+	if err != nil {
+		fmt.Printf("[ERROR] %v\n", err)
+		return 1
+	}
 
-        case "/history":
-            if len(fields) < 2 {
-                fmt.Println("[ERROR] Usage: /history <contact> [count]")
-                continue
-            }
-            identifier := fields[1]
-            limit := 20
-            if len(fields) > 2 {
-                if l, err := strconv.Atoi(fields[2]); err == nil && l > 0 {
-                    limit = l
-                }
-            }
-            var contactID int
-            err := node.DB.QueryRow("SELECT id FROM contacts WHERE username = ? OR peer_id = ? OR tox_id = ?", identifier, identifier, identifier).Scan(&contactID)
-            if err != nil {
-                fmt.Println("[ERROR] Contact not found")
-                continue
-            }
-            rows, err := node.DB.Query(`
-                SELECT is_outgoing, message, timestamp
-                FROM messages
-                WHERE contact_id = ?
-                ORDER BY timestamp DESC LIMIT ?
-            `, contactID, limit)
-            if err != nil {
-                fmt.Printf("[ERROR] Failed to read history: %v\n", err)
-                continue
-            }
-            defer rows.Close()
-            var msgs []string
-            for rows.Next() {
-                var outgoing bool
-                var msg string
-                var ts int64
-                rows.Scan(&outgoing, &msg, &ts)
-                direction := "→"
-                if !outgoing {
-                    direction = "←"
-                }
-                t := time.Unix(ts, 0).Format("15:04:05")
-                msgs = append(msgs, fmt.Sprintf("%s [%s] %s", direction, t, msg))
-            }
-            if len(msgs) == 0 {
-                fmt.Println("[INFO] No messages with this contact")
-            } else {
-                fmt.Println("[HISTORY] Messages:")
-                for i := len(msgs) - 1; i >= 0; i-- {
-                    fmt.Println("  ", msgs[i])
-                }
-            }
+	if ansiOK {
+		clearScreen()
+	}
+	banner(color)
+	fmt.Println("[INFO] Opening database and starting the network...")
 
-        case "/remove":
-            if len(fields) < 2 {
-                fmt.Println("[ERROR] Usage: /remove <name_or_id>")
-                continue
-            }
-            identifier := fields[1]
-            tx, err := node.DB.Begin()
-            if err != nil {
-                fmt.Printf("[ERROR] Transaction start failed: %v\n", err)
-                continue
-            }
-            _, err = tx.Exec("DELETE FROM messages WHERE contact_id = (SELECT id FROM contacts WHERE username = ? OR peer_id = ? OR tox_id = ?)", identifier, identifier, identifier)
-            if err != nil {
-                tx.Rollback()
-                fmt.Printf("[ERROR] Failed to delete messages: %v\n", err)
-                continue
-            }
-            _, err = tx.Exec("DELETE FROM contacts WHERE username = ? OR peer_id = ? OR tox_id = ?", identifier, identifier, identifier)
-            if err != nil {
-                tx.Rollback()
-                fmt.Printf("[ERROR] Failed to delete contact: %v\n", err)
-                continue
-            }
-            if err := tx.Commit(); err != nil {
-                fmt.Printf("[ERROR] Commit failed: %v\n", err)
-            } else {
-                fmt.Println("[OK] Contact removed")
-            }
+	node, err := core.NewNode(&core.Config{
+		Mode:     opts.mode,
+		DBPath:   dbPath,
+		ProxyURL: opts.proxy,
+		OnEvent:  c.onEvent,
+		Auth:     c.auth,
+	}, password)
+	if err != nil {
+		fmt.Printf("[ERROR] Startup failed: %v\n", err)
+		return 1
+	}
+	c.node = node
+	running.Store(node)
 
-        //case "/debug":
-        //    lines, err := node.DebugContacts()
-        //    if err != nil {
-        //        fmt.Printf("[ERROR] %v\n", err)
-        //        continue
-        //    }
-        //    fmt.Println("[DEBUG] Contacts table contents:")
-        //    for _, l := range lines {
-        //        fmt.Println("  ", l)
-        //    }
+	code := 0
+	if err := node.Start(); err != nil {
+		fmt.Printf("[ERROR] %v\n", err)
+		code = 1
+	} else if ansiOK && !opts.plain {
+		if err := c.runTUI(); err != nil {
+			fmt.Printf("[ERROR] %v\n", err)
+			code = 1
+		}
+	} else {
+		c.println("[START] Mode:", node.Mode())
+		c.println("[ID] Gramium ID:", node.GetIDs()["gramium"])
+		c.println("\n[INFO] Enter a command (/help for list)")
+		c.loop()
+	}
+	if err := node.Stop(); err != nil {
+		fmt.Printf("[ERROR] Failed to save database: %v\n", err)
+		code = 1
+	}
+	if c.purged {
+		fmt.Println("[OK] All data deleted.")
+	}
+	fmt.Println("[INFO] Goodbye!")
+	return code
+}
 
-        case "/verify":
-            if err := node.VerifyIntegrity(); err != nil {
-                fmt.Printf("[ERROR] Integrity check failed: %v\n", err)
-            } else {
-                fmt.Println("[OK] All messages integrity verified.")
-            }
+func (c *cli) runTUI() error {
+	fd := int(os.Stdin.Fd())
+	state, err := term.MakeRaw(fd)
+	if err != nil {
+		return err
+	}
+	defer term.Restore(fd, state)
+	// Raw mode resets console flags on some systems.
+	restore, err := tui.EnableVT()
+	defer restore()
+	if err != nil {
+		return err
+	}
 
-        case "/decryptdb":
-            fmt.Println("[WARNING] This will export your entire decrypted database (including all messages and keys) in plain text.")
-            fmt.Println("[WARNING] Only use this for debugging/admin purposes. The exported file is NOT encrypted.")
-            fmt.Print("[WARNING] Are you sure you want to continue? (y/N): ")
-            scanner := bufio.NewScanner(os.Stdin)
-            scanner.Scan()
-            if strings.ToLower(scanner.Text()) != "y" {
-                fmt.Println("[INFO] Export cancelled.")
-                continue
-            }
-            method, err := node.AuthManager.LoadAuthMeta()
-            if err != nil {
-                fmt.Println("[ERROR] Failed to determine authentication method:", err)
-                continue
-            }
-            var exportPassword string
-            switch method {
-            case 1:
-                fmt.Print("[AUTH] Enter master key: ")
-                pw, _ := term.ReadPassword(int(syscall.Stdin))
-                fmt.Println()
-                exportPassword = string(pw)
-            case 2:
-                fmt.Print("[AUTH] Enter login: ")
-                scanner.Scan()
-                login := strings.TrimSpace(scanner.Text())
-                fmt.Print("[AUTH] Enter password: ")
-                pw, _ := term.ReadPassword(int(syscall.Stdin))
-                fmt.Println()
-                exportPassword = login + ";" + string(pw)
-            case 3:
-                fmt.Print("[AUTH] Enter seed phrase: ")
-                scanner.Scan()
-                exportPassword = strings.TrimSpace(scanner.Text())
-            }
-            if err := node.ExportDecryptedDB(exportPassword); err != nil {
-                fmt.Printf("[ERROR] Export failed: %v\n", err)
-            } else {
-                home, _ := os.UserHomeDir()
-                fmt.Printf("[OK] Database exported to: %s/.gramium/decrypted/gramium.db\n", home)
-            }
+	app := tui.New(c, c.color)
+	c.con = app
+	app.Print(tui.Good, "Your ID: "+c.node.GetIDs()["gramium"])
+	app.Print(tui.Dim, "Add a contact: /add <name> <id>   Proxy: /proxy   All commands: /help")
+	c.app.Store(app)
+	defer func() {
+		c.app.Store(nil)
+		c.con = plainConsole{c}
+	}()
+	// Libraries logging to stderr would corrupt the screen.
+	stderr := os.Stderr
+	if c.logFile != nil {
+		os.Stderr = c.logFile
+		defer func() { os.Stderr = stderr }()
+	}
+	return app.Run(os.Stdin, os.Stdout, func() (int, int, error) { return term.GetSize(int(os.Stdout.Fd())) })
+}
 
-        case "/purge":
-            fmt.Print("[WARNING] Are you sure you want to delete all data (contacts, history, keys)? (y/N): ")
-            scanner := bufio.NewScanner(os.Stdin)
-            scanner.Scan()
-            confirm := strings.TrimSpace(scanner.Text())
-            if confirm != "y" && confirm != "Y" {
-                fmt.Println("[INFO] Operation cancelled")
-                continue
-            }
+func (c *cli) loop() {
+	for {
+		input, err := c.readLine("> ")
+		if err != nil {
+			return
+		}
+		if input == "" {
+			continue
+		}
+		cmd, rest := cut(input)
+		if cmd == "/exit" {
+			return
+		}
+		quit, err := c.run(cmd, rest)
+		if err != nil {
+			fmt.Printf("[ERROR] %s\n", clean(err.Error()))
+		}
+		if quit {
+			return
+		}
+	}
+}
 
-            method, err := node.AuthManager.LoadAuthMeta()
-            if err != nil {
-                fmt.Printf("[ERROR] Failed to determine authentication method: %v\n", err)
-                continue
-            }
+// cut splits off the first word and keeps the spacing of the rest.
+func cut(s string) (string, string) {
+	i := strings.IndexAny(s, " \t")
+	if i < 0 {
+		return s, ""
+	}
+	return s[:i], strings.TrimSpace(s[i:])
+}
 
-            var purgePassword string
+func unquote(s string) string {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
 
-            switch method {
-            case 1:
-                fmt.Print("[AUTH] Enter master key: ")
-                pw, _ := term.ReadPassword(int(syscall.Stdin))
-                fmt.Println()
-                purgePassword = string(pw)
+func suffix(state core.MessageState) string {
+	if mark := marks[state]; mark != "" {
+		return " (" + mark + ")"
+	}
+	return ""
+}
 
-            case 2:
-                fmt.Print("[AUTH] Enter login (auth): ")
-                scanner.Scan()
-                login := strings.TrimSpace(scanner.Text())
-                fmt.Print("[AUTH] Enter password: ")
-                pw, _ := term.ReadPassword(int(syscall.Stdin))
-                fmt.Println()
-                purgePassword = login + ";" + string(pw)
+func usage(text string) error {
+	return errors.New("usage: " + text)
+}
 
-            case 3:
-                fmt.Print("[AUTH] Enter seed phrase (12 words): ")
-                scanner.Scan()
-                purgePassword = strings.TrimSpace(scanner.Text())
-            }
+func (c *cli) run(cmd, rest string) (quit bool, err error) {
+	node := c.node
+	args := strings.Fields(rest)
 
-            if err := node.AuthManager.PurgeDatabase(purgePassword); err != nil {
-                fmt.Printf("[ERROR] Purge failed: %v\n", err)
-                continue
-            }
+	switch cmd {
+	case "/help":
+		c.println(helpText)
 
-            fmt.Println("[OK] All data deleted. Program will exit.")
-            node.Stop()
-            return
-        
-        case "/exit":
-            fmt.Println("[INFO] Goodbye!")
-            return
+	case "/proxy":
+		return false, c.proxy(args)
 
-        default:
-            fmt.Println("[ERROR] Unknown command. Type /help")
-        }
-    }
+	case "/me":
+		m := node.GetMyMeta()
+		c.println("[ID]", node.GetIDs()["gramium"])
+		//TOX DISABLED!!!
+		//
+		//if toxID, ok := ids["tox"]; ok {
+		//    c.printf("[TOX] Tox ID: %s\n", toxID)
+		//} else {
+		//    c.println("[TOX] Tox is not running")
+		//}
+		//
+		//TOX DISABLED!!!
+		c.printf("[USER] Username: %s\n[DISPLAY] %s\n[BIO] %s\n[STATUS] %s\n[CLIENT] %s v%s\n",
+			clean(m.Username), clean(m.DisplayName), clean(m.Bio), clean(m.Status), m.ClientName, m.ClientVersion)
+
+	case "/setmeta":
+		key, value := cut(rest)
+		if key == "" || value == "" {
+			return false, usage("/setmeta <key> <value>")
+		}
+		if err := node.SetProfile(key, unquote(value)); err != nil {
+			return false, err
+		}
+		c.println("[OK] Profile updated")
+
+	case "/status":
+		s := node.GetStatus()
+		c.printf("Peer ID:    %s\nMode:       %s\nContacts:   %d\nConnected:  %d peers\nBootstrap:  %d ok, %d failed\n",
+			s.PeerID, s.Mode, s.ContactsCount, s.ConnectedPeers, s.BootstrapOK, s.BootstrapFailed)
+		for _, a := range s.ConnectedAddrs {
+			c.println("    [ONLINE]", a)
+		}
+		for _, a := range s.FailedAddrs {
+			c.println("    [OFFLINE]", a)
+		}
+
+	case "/addr":
+		addrs := node.Addrs()
+		if len(addrs) == 0 {
+			c.println("[INFO] No addresses yet (behind a proxy a relay address may take a minute)")
+		}
+		for _, a := range addrs {
+			c.println(" ", a)
+		}
+
+	case "/bootstrap":
+		sub, addr := cut(rest)
+		switch {
+		case sub == "list":
+			peers, err := node.ListBootstrapPeers()
+			if err != nil {
+				return false, err
+			}
+			if len(peers) == 0 {
+				c.println("[INFO] None configured; libp2p default nodes are used")
+			}
+			for i, p := range peers {
+				c.printf("  %d. %s\n", i+1, p)
+			}
+		case sub == "add" && addr != "":
+			if err := node.AddBootstrapPeer(addr); err != nil {
+				return false, err
+			}
+			c.println("[OK] Added; used after restart or /switch")
+		case sub == "remove" && addr != "":
+			if err := node.RemoveBootstrapPeer(addr); err != nil {
+				return false, err
+			}
+			c.println("[OK] Removed")
+		default:
+			return false, usage("/bootstrap list|add|remove [multiaddr]")
+		}
+
+	case "/changepass":
+		return false, c.changePassword()
+
+	case "/switch":
+		if len(args) != 1 {
+			return false, usage("/switch <speed|anonymity>")
+		}
+		if err := node.SwitchMode(args[0]); err != nil {
+			return false, err
+		}
+		c.println("[OK] Mode:", node.Mode())
+
+	case "/add":
+		if len(args) < 2 || len(args) > 3 {
+			return false, usage("/add <name> <id1> [id2]")
+		}
+		var peerID, toxID string
+		for _, id := range args[1:] {
+			if strings.HasPrefix(id, "tox:") {
+				toxID = strings.TrimPrefix(id, "tox:")
+			} else {
+				peerID = id
+			}
+		}
+		if err := node.AddContact(args[0], peerID, toxID); err != nil {
+			return false, err
+		}
+		c.println("[OK] Contact saved:", args[0])
+
+	case "/list":
+		contacts, err := node.Contacts()
+		if err != nil {
+			return false, err
+		}
+		if len(contacts) == 0 {
+			c.println("[INFO] No contacts")
+		}
+		for _, k := range contacts {
+			flags := ""
+			if k.Blocked {
+				flags = " [BLOCKED]"
+			}
+			status := k.Status
+			if status == "" {
+				status = "unknown"
+			}
+			c.printf("  - %s [%s] gramium:%s%s\n", clean(k.Label()), clean(status), k.PeerID, flags)
+		}
+
+	case "/whois":
+		if len(args) != 1 {
+			return false, usage("/whois <name|id>")
+		}
+		k, err := node.FindContact(args[0])
+		if err != nil {
+			return false, err
+		}
+		c.printf("[NAME] %s\n[ID] gramium:%s\n", clean(k.Label()), k.PeerID)
+		c.printf("Claims to be: %s %s\n", clean(k.Username), clean(k.DisplayName))
+		c.printf("[BIO] %s\n[STATUS] %s\n[CLIENT] %s %s %s\n",
+			clean(k.Bio), clean(k.Status), clean(k.ClientName), clean(k.ClientVersion), clean(k.ClientOS))
+		if !k.LastSeen.IsZero() {
+			c.println("[SEEN]", k.LastSeen.Format("2006-01-02 15:04"))
+		}
+
+	case "/remove", "/block", "/unblock":
+		if len(args) != 1 {
+			return false, usage(cmd + " <name|id>")
+		}
+		if cmd == "/remove" {
+			err = node.RemoveContact(args[0])
+		} else {
+			err = node.SetBlocked(args[0], cmd == "/block")
+		}
+		if err != nil {
+			return false, err
+		}
+		c.println("[OK] Done")
+
+	case "/send":
+		//TOX DISABLED!!!
+		//
+		//if len(fields) < 4 {
+		//
+		//protocol := fields[1]
+		//to := fields[2]
+		//message := strings.Join(fields[3:], " ")
+		//if protocol != "gramium" && protocol != "tox" {
+		//    c.println("[ERROR] Protocol must be gramium or tox")
+		//    continue
+		//}
+		//if err := node.SendMessage(to, []byte(message), protocol); err != nil {
+		//c.printf("[OK] Message sent via %s\n", protocol)
+		//
+		//TOX DISABLED!!!
+		to, message := cut(rest)
+		if to == "" || message == "" {
+			return false, usage("/send <name|id> <message>")
+		}
+		res, err := node.SendMessage(to, []byte(unquote(message)), "gramium")
+		if err != nil {
+			return false, err
+		}
+		switch res.Message.State {
+		case core.StateDelivered:
+			c.println("[OK] Delivered")
+		case core.StateSent:
+			c.println("[OK] Sent (old client, delivery not confirmed)")
+		default:
+			reason := "queued behind earlier messages"
+			if res.Reason != nil {
+				reason = res.Reason.Error()
+			}
+			c.println("[QUEUED] Will retry while Gramium runs:", clean(reason))
+		}
+
+	case "/history":
+		if len(args) < 1 || len(args) > 2 {
+			return false, usage("/history <name|id> [n]")
+		}
+		limit := 20
+		if len(args) == 2 {
+			if limit, err = strconv.Atoi(args[1]); err != nil || limit < 1 {
+				return false, usage("/history <name|id> [n]")
+			}
+		}
+		messages, err := node.History(args[0], limit)
+		if err != nil {
+			return false, err
+		}
+		if len(messages) == 0 {
+			c.println("[INFO] No messages with this contact")
+		}
+		for _, m := range messages {
+			direction := "←"
+			if m.Outgoing {
+				direction = "→"
+			}
+			c.printf("  %s [%s] %s%s\n", direction, m.Time.Format("2006-01-02 15:04"), clean(m.Text), suffix(m.State))
+		}
+
+	case "/verify":
+		if err := node.VerifyIntegrity(); err != nil {
+			return false, err
+		}
+		c.println("[OK] History integrity verified")
+
+	case "/ip":
+		info, err := node.GetIPInfo()
+		if err != nil {
+			return false, err
+		}
+		c.printf("[IP] %s (%s/%s/%s - %.4f,%.4f); TZ: %s; ISP: %s; AS: %s\n",
+			info.Query, info.Country, info.RegionName, info.City, info.Lat, info.Lon, info.Timezone, info.Isp, info.As)
+
+	case "/decryptdb":
+		c.println("[WARNING] The copy is NOT encrypted and contains your messages and private key.")
+		answer, err := c.con.Ask("Continue? (y/N): ", false)
+		if err != nil || !strings.EqualFold(answer, "y") {
+			return false, err
+		}
+		password, err := c.currentPassword()
+		if err != nil {
+			return false, err
+		}
+		if err := node.ExportDecryptedDB(password); err != nil {
+			return false, err
+		}
+		c.println("[OK] Exported to", node.DecryptedExportPath())
+
+	case "/purge":
+		answer, err := c.con.Ask("[WARNING] Delete contacts, history and keys forever? (y/N): ", false)
+		if err != nil || !strings.EqualFold(answer, "y") {
+			return false, err
+		}
+		password, err := c.currentPassword()
+		if err != nil {
+			return false, err
+		}
+		if err := c.auth.VerifyPassword(password); err != nil {
+			return false, err
+		}
+		// Windows cannot delete an open file.
+		logrus.SetOutput(io.Discard)
+		log.SetOutput(io.Discard)
+		if c.logFile != nil {
+			c.logFile.Close()
+		}
+		err = c.auth.PurgeDatabase(password)
+		c.purged = err == nil
+		return true, err
+
+	default:
+		return false, errors.New("unknown command, type /help")
+	}
+	return false, nil
+}
+
+func (c *cli) currentPassword() (string, error) {
+	method, err := c.auth.LoadAuthMeta()
+	if err != nil {
+		return "", err
+	}
+	password, _, err := c.credentials(method)
+	return password, err
+}
+
+func (c *cli) changePassword() error {
+	method, err := c.auth.LoadAuthMeta()
+	if err != nil {
+		return err
+	}
+	if method == core.MethodSeed {
+		return errors.New("a seed phrase cannot be changed")
+	}
+	old, _, err := c.credentials(method)
+	if err != nil {
+		return err
+	}
+	if err := c.auth.VerifyPassword(old); err != nil {
+		return err
+	}
+	var login string
+	if method == core.MethodLoginPassword {
+		if login, err = c.con.Ask("[AUTH] New login: ", false); err != nil {
+			return err
+		}
+	}
+	password, err := c.newPassword("[AUTH] New password: ")
+	if err != nil {
+		return err
+	}
+	if method == core.MethodLoginPassword {
+		password = login + ";" + password
+	}
+	if err := c.auth.ChangePassword(old, password); err != nil {
+		return err
+	}
+	if method == 4 {
+		if err := c.auth.SaveAuthMeta(core.MethodPassword); err != nil {
+			return err
+		}
+	}
+	c.println("[OK] Password changed")
+	return nil
+}
+
+// proxy shows, sets or removes the saved proxy.
+func (c *cli) proxy(args []string) error {
+	node := c.node
+	switch {
+	case len(args) == 0:
+		if current := node.Proxy(); current != "" {
+			c.println("[INFO] Proxy:", core.RedactProxy(current))
+		} else {
+			c.println("[INFO] No proxy. Add one: /proxy socks5://127.0.0.1:9050")
+		}
+		return nil
+	case len(args) != 1:
+		return usage("/proxy [socks5://host:port | http://host:port | off]")
+	case args[0] == "off":
+		if err := node.SetProxy(""); err != nil {
+			return err
+		}
+		c.println("[OK] Proxy removed; connections are direct now")
+		return nil
+	}
+	if err := node.SetProxy(args[0]); err != nil {
+		return err
+	}
+	c.println("[OK] Proxy saved and applied:", core.RedactProxy(args[0]))
+	if u, err := url.Parse(args[0]); err == nil {
+		conn, err := net.DialTimeout("tcp", u.Host, 5*time.Second)
+		if err != nil {
+			c.println("[WARNING] The proxy does not answer; nothing will connect until it does")
+		} else {
+			conn.Close()
+		}
+	}
+	return nil
 }

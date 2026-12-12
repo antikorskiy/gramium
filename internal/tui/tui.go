@@ -1,0 +1,457 @@
+// Package tui is a small full-screen chat interface that needs only ANSI escapes.
+package tui
+
+import (
+	"errors"
+	"io"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Style colours a line of console output.
+type Style int
+
+const (
+	Plain Style = iota
+	Info
+	Good
+	Warn
+	Bad
+	Dim
+)
+
+type Contact struct {
+	ID      string // stable identifier passed back to the Backend
+	Name    string
+	Unknown bool
+	Blocked bool
+}
+
+type Message struct {
+	Outgoing bool
+	Text     string
+	Time     time.Time
+	Mark     string // for example "queued"
+}
+
+// Console is what a command uses to talk to the user.
+type Console interface {
+	Print(style Style, text string)
+	// Ask blocks until the user answers. It returns ErrCancelled on Esc or exit.
+	Ask(prompt string, secret bool) (string, error)
+}
+
+// Backend is implemented by the application. Methods are called off the UI lock.
+type Backend interface {
+	Contacts() ([]Contact, error)
+	History(id string) ([]Message, error)
+	Status() []string
+	Send(id, text string) error // must not wait for delivery
+	Command(line string, c Console) (quit bool, err error)
+}
+
+var ErrCancelled = errors.New("cancelled")
+
+const (
+	maxLog     = 2000
+	maxHistory = 100
+)
+
+type logLine struct {
+	style Style
+	text  string
+}
+
+type prompt struct {
+	label  string
+	secret bool
+	answer chan string
+}
+
+type App struct {
+	backend Backend
+	color   bool
+
+	mu       sync.Mutex
+	contacts []Contact
+	messages []Message
+	status   []string
+	log      []logLine
+	unread   map[string]int
+	current  string // contact ID; empty means the console
+	input    []rune
+	cursor   int
+	history  []string
+	histPos  int
+	scroll   int
+	prompts  []*prompt
+	pasting  bool
+	busy     bool
+	closed   bool
+
+	redraw  chan struct{}
+	refresh chan struct{}
+	done    chan struct{}
+}
+
+func New(backend Backend, color bool) *App {
+	return &App{
+		backend: backend,
+		color:   color,
+		unread:  make(map[string]int),
+		redraw:  make(chan struct{}, 1),
+		refresh: make(chan struct{}, 1),
+		done:    make(chan struct{}),
+	}
+}
+
+func signal(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
+}
+
+// Print adds text to the console view.
+func (a *App) Print(style Style, text string) {
+	a.mu.Lock()
+	for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
+		a.log = append(a.log, logLine{style, line})
+	}
+	if len(a.log) > maxLog {
+		a.log = a.log[len(a.log)-maxLog:]
+	}
+	a.mu.Unlock()
+	signal(a.redraw)
+}
+
+func (a *App) Ask(label string, secret bool) (string, error) {
+	p := &prompt{label: label, secret: secret, answer: make(chan string, 1)}
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return "", ErrCancelled
+	}
+	a.prompts = append(a.prompts, p)
+	a.input, a.cursor = nil, 0
+	a.mu.Unlock()
+	signal(a.redraw)
+	select {
+	case s, ok := <-p.answer:
+		if !ok {
+			return "", ErrCancelled
+		}
+		return s, nil
+	case <-a.done:
+		return "", ErrCancelled
+	}
+}
+
+// Incoming tells the UI that the history of a contact changed.
+func (a *App) Incoming(id string, isNew bool) {
+	a.mu.Lock()
+	if isNew && id != a.current {
+		a.unread[id]++
+	}
+	a.mu.Unlock()
+	signal(a.refresh)
+}
+
+// Close stops Run. It is safe to call from any goroutine and more than once.
+func (a *App) Close() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.closed {
+		a.closed = true
+		close(a.done)
+	}
+}
+
+func (a *App) load() {
+	a.mu.Lock()
+	id := a.current
+	a.mu.Unlock()
+
+	contacts, err := a.backend.Contacts()
+	var messages []Message
+	if err == nil && id != "" {
+		messages, err = a.backend.History(id)
+	}
+	status := a.backend.Status()
+
+	a.mu.Lock()
+	a.status = status
+	if err == nil {
+		a.contacts = contacts
+		if a.current == id {
+			a.messages = messages
+		}
+	}
+	a.mu.Unlock()
+	signal(a.redraw)
+}
+
+// Run draws the interface and handles input until the user quits.
+func (a *App) Run(in io.Reader, out io.Writer, size func() (int, int, error)) error {
+	// Alternate screen and bracketed paste; both are undone on return.
+	io.WriteString(out, "\x1b[?1049h\x1b[?2004h")
+	defer io.WriteString(out, "\x1b[0m\x1b[?2004l\x1b[?1049l\x1b[?25h")
+	defer a.Close()
+
+	chunks := make(chan []byte)
+	go func() {
+		defer close(chunks)
+		buf := make([]byte, 4096)
+		for {
+			n, err := in.Read(buf)
+			if n > 0 {
+				select {
+				case chunks <- append([]byte(nil), buf[:n]...):
+				case <-a.done:
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	go func() {
+		tick := time.NewTicker(2 * time.Second)
+		defer tick.Stop()
+		for {
+			a.load()
+			select {
+			case <-a.done:
+				return
+			case <-a.refresh:
+			case <-tick.C:
+			}
+		}
+	}()
+
+	resize := time.NewTicker(200 * time.Millisecond)
+	defer resize.Stop()
+	var pending []byte
+	var w, h int
+	draw := func() {
+		if nw, nh, err := size(); err == nil && nw > 0 && nh > 0 {
+			w, h = nw, nh
+		}
+		if w > 0 {
+			io.WriteString(out, a.render(w, h))
+		}
+	}
+	draw()
+	for {
+		select {
+		case <-a.done:
+			return nil
+		case chunk, ok := <-chunks:
+			if !ok {
+				return nil
+			}
+			var keys []key
+			keys, pending = parseKeys(append(pending, chunk...))
+			for _, k := range keys {
+				if a.handle(k) {
+					return nil
+				}
+			}
+			draw()
+		case <-a.redraw:
+			draw()
+		case <-resize.C:
+			if nw, nh, err := size(); err == nil && (nw != w || nh != h) {
+				io.WriteString(out, "\x1b[2J")
+				draw()
+			}
+		}
+	}
+}
+
+// handle applies one key and reports whether to quit.
+func (a *App) handle(k key) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var asking *prompt
+	if len(a.prompts) > 0 {
+		asking = a.prompts[0]
+	}
+	switch k.code {
+	case keyRune:
+		a.insert(k.r)
+	case keyPasteStart:
+		a.pasting = true
+	case keyPasteEnd:
+		a.pasting = false
+	case keyEnter:
+		if a.pasting { // a pasted newline must not send
+			a.insert(' ')
+			return false
+		}
+		a.submit()
+	case keyBackspace:
+		if a.cursor > 0 {
+			a.input = append(a.input[:a.cursor-1], a.input[a.cursor:]...)
+			a.cursor--
+		}
+	case keyDelete:
+		if a.cursor < len(a.input) {
+			a.input = append(a.input[:a.cursor], a.input[a.cursor+1:]...)
+		}
+	case keyLeft:
+		a.cursor = max(a.cursor-1, 0)
+	case keyRight:
+		a.cursor = min(a.cursor+1, len(a.input))
+	case keyHome:
+		a.cursor = 0
+	case keyEnd:
+		a.cursor = len(a.input)
+	case keyClearLine:
+		a.input, a.cursor = nil, 0
+	case keyDeleteWord:
+		i := a.cursor
+		for i > 0 && a.input[i-1] == ' ' {
+			i--
+		}
+		for i > 0 && a.input[i-1] != ' ' {
+			i--
+		}
+		a.input = append(a.input[:i], a.input[a.cursor:]...)
+		a.cursor = i
+	case keyUp, keyDown:
+		if asking != nil || len(a.history) == 0 {
+			return false
+		}
+		if k.code == keyUp {
+			a.histPos = max(a.histPos-1, 0)
+		} else {
+			a.histPos = min(a.histPos+1, len(a.history))
+		}
+		a.input = nil
+		if a.histPos < len(a.history) {
+			a.input = []rune(a.history[a.histPos])
+		}
+		a.cursor = len(a.input)
+	case keyPageUp:
+		a.scroll += 10
+	case keyPageDown:
+		a.scroll = max(a.scroll-10, 0)
+	case keyTab:
+		a.cycle(1)
+	case keyBackTab:
+		a.cycle(-1)
+	case keyEsc:
+		if asking != nil {
+			a.cancelPrompt()
+		} else {
+			a.open("")
+		}
+	case keyQuit:
+		if asking == nil {
+			return true
+		}
+		a.cancelPrompt()
+	case keyRedraw:
+		signal(a.refresh)
+	}
+	return false
+}
+
+func (a *App) insert(r rune) {
+	if len(a.input) >= 4096 {
+		return
+	}
+	a.input = append(a.input[:a.cursor], append([]rune{r}, a.input[a.cursor:]...)...)
+	a.cursor++
+}
+
+func (a *App) cancelPrompt() {
+	close(a.prompts[0].answer)
+	a.prompts = a.prompts[1:]
+	a.input, a.cursor = nil, 0
+}
+
+func (a *App) open(id string) {
+	a.current, a.messages, a.scroll = id, nil, 0
+	delete(a.unread, id)
+	signal(a.refresh)
+}
+
+func (a *App) cycle(step int) {
+	ids := []string{""}
+	for _, c := range a.contacts {
+		ids = append(ids, c.ID)
+	}
+	at := 0
+	for i, id := range ids {
+		if id == a.current {
+			at = i
+		}
+	}
+	a.open(ids[(at+step+len(ids))%len(ids)])
+}
+
+// submit is called with the lock held.
+func (a *App) submit() {
+	text := string(a.input)
+	if len(a.prompts) > 0 {
+		a.prompts[0].answer <- text
+		a.prompts = a.prompts[1:]
+		a.input, a.cursor = nil, 0
+		return
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	if a.busy && strings.HasPrefix(text, "/") {
+		return // keep the input until the running command ends
+	}
+	a.input, a.cursor, a.scroll = nil, 0, 0
+	// Lines that may carry a proxy password are not remembered.
+	if !(strings.HasPrefix(text, "/proxy") && strings.Contains(text, "@")) {
+		a.history = append(a.history, text)
+		if len(a.history) > maxHistory {
+			a.history = a.history[1:]
+		}
+	}
+	a.histPos = len(a.history)
+
+	current := a.current
+	if !strings.HasPrefix(text, "/") {
+		if current == "" {
+			a.log = append(a.log, logLine{Warn, "Press Tab to choose a contact, or type /help"})
+			return
+		}
+		go func() {
+			if err := a.backend.Send(current, text); err != nil {
+				a.Print(Bad, err.Error())
+				a.mu.Lock()
+				a.open("")
+				a.mu.Unlock()
+			}
+			signal(a.refresh)
+		}()
+		return
+	}
+	// Command output goes to the console, so show it.
+	a.open("")
+	a.busy = true
+	go func() {
+		quit, err := a.backend.Command(text, a)
+		if err != nil {
+			a.Print(Bad, err.Error())
+		}
+		a.mu.Lock()
+		a.busy = false
+		a.mu.Unlock()
+		if quit {
+			a.Close()
+		}
+		signal(a.refresh)
+	}()
+}

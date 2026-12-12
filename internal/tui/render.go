@@ -1,0 +1,232 @@
+package tui
+
+import (
+	"fmt"
+	"hash/fnv"
+	"strings"
+
+	"gramium/internal/safe"
+)
+
+const (
+	reset   = "\x1b[0m"
+	bold    = "\x1b[1m"
+	dim     = "\x1b[2m"
+	inverse = "\x1b[7m"
+	red     = "\x1b[31m"
+	green   = "\x1b[32m"
+	yellow  = "\x1b[33m"
+	blue    = "\x1b[34m"
+	magenta = "\x1b[35m"
+	cyan    = "\x1b[36m"
+	barBG   = "\x1b[44;97m"
+)
+
+var styleColor = map[Style]string{Info: cyan, Good: green, Warn: yellow, Bad: red, Dim: dim}
+
+var nameColors = []string{cyan, magenta, yellow, green, blue}
+
+func nameColor(id string) string {
+	h := fnv.New32a()
+	h.Write([]byte(id))
+	return nameColors[h.Sum32()%uint32(len(nameColors))]
+}
+
+// paint wraps already sanitized text in a colour.
+func (a *App) paint(style, text string) string {
+	if !a.color || style == "" {
+		return text
+	}
+	return style + text + reset
+}
+
+// bar paints a highlighted row; without colour it uses inverse video.
+func (a *App) bar(text string) string {
+	if !a.color {
+		return inverse + text + reset
+	}
+	return barBG + bold + text + reset
+}
+
+// sanitize is the last line of defence against terminal escapes in any text.
+func sanitize(s string) string { return safe.Text(s, 1<<16) }
+
+type cell struct{ style, text string }
+
+func (a *App) body(w, h int) []cell {
+	var lines []cell
+	if a.current == "" {
+		for _, l := range a.log {
+			for _, part := range wrap(sanitize(l.text), w) {
+				lines = append(lines, cell{styleColor[l.style], part})
+			}
+		}
+	} else {
+		name := a.name(a.current)
+		day := ""
+		for _, m := range a.messages {
+			if d := m.Time.Format("02 Jan 2006"); d != day {
+				day = d
+				lines = append(lines, cell{dim, "── " + d + " ──"})
+			}
+			who, style := name, nameColor(a.current)
+			if m.Outgoing {
+				who, style = "you", green
+			}
+			head := m.Time.Format("15:04") + " " + sanitize(who)
+			if m.Mark != "" {
+				head += " (" + m.Mark + ")"
+			}
+			lines = append(lines, cell{style + bold, head})
+			for _, part := range wrap(sanitize(m.Text), w-2) {
+				lines = append(lines, cell{"", "  " + part})
+			}
+		}
+		if len(a.messages) == 0 {
+			lines = append(lines, cell{dim, "No messages yet. Type and press Enter."})
+		}
+	}
+	a.scroll = min(a.scroll, max(len(lines)-h, 0))
+	end := len(lines) - a.scroll
+	lines = lines[max(end-h, 0):end]
+	for len(lines) < h {
+		lines = append(lines, cell{})
+	}
+	return lines
+}
+
+func (a *App) name(id string) string {
+	for _, c := range a.contacts {
+		if c.ID == id {
+			return c.Name
+		}
+	}
+	return id
+}
+
+func (a *App) sidebar(w, h int) []string {
+	total := 0
+	for _, n := range a.unread {
+		total += n
+	}
+	entries := []Contact{{Name: "Console"}}
+	entries = append(entries, a.contacts...)
+	selected := 0
+	for i, c := range entries {
+		if c.ID == a.current {
+			selected = i
+		}
+	}
+	first := max(selected-h+1, 0)
+	rows := make([]string, 0, h)
+	for i := first; i < len(entries) && len(rows) < h; i++ {
+		c := entries[i]
+		mark, style := "● ", nameColor(c.ID)
+		switch {
+		case c.ID == "":
+			mark, style = "▸ ", bold
+		case c.Blocked:
+			mark, style = "✕ ", red
+		case c.Unknown:
+			mark, style = "? ", yellow
+		}
+		label := mark + sanitize(c.Name)
+		badge := ""
+		if n := a.unread[c.ID]; c.ID != "" && n > 0 {
+			badge = fmt.Sprintf(" %d", n)
+		}
+		row := fit(label, w-width(badge))
+		if i == selected {
+			rows = append(rows, a.paint(inverse+style, row+badge))
+		} else {
+			rows = append(rows, a.paint(style, row)+a.paint(red+bold, badge))
+		}
+	}
+	for len(rows) < h {
+		rows = append(rows, strings.Repeat(" ", w))
+	}
+	return rows
+}
+
+// render builds one complete frame. It overwrites lines instead of clearing, to avoid flicker.
+func (a *App) render(w, h int) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	var b strings.Builder
+	b.WriteString("\x1b[?25l\x1b[H")
+	if w < 30 || h < 8 {
+		b.WriteString("\x1b[2JWindow too small")
+		return b.String()
+	}
+	side := min(max(w/4, 14), 28)
+	if w < 50 {
+		side = 0 // narrow terminals (phones) show only the conversation
+	}
+	bodyW := w
+	if side > 0 {
+		bodyW = w - side - 3
+	}
+	bodyH := h - 3
+
+	title := " Gramium"
+	if a.current != "" {
+		title += " › " + sanitize(a.name(a.current))
+	}
+	status := sanitize(strings.Join(a.status, " · ")) + " "
+	gap := max(w-width(title)-width(status), 1)
+	b.WriteString(a.bar(fit(title+strings.Repeat(" ", gap)+status, w)))
+
+	var left []string
+	if side > 0 {
+		left = a.sidebar(side, bodyH)
+	}
+	for i, line := range a.body(bodyW, bodyH) {
+		fmt.Fprintf(&b, "\x1b[%d;1H", i+2)
+		if side > 0 {
+			b.WriteString(left[i])
+			// An absolute column keeps the separator straight even if a width guess is wrong.
+			fmt.Fprintf(&b, "\x1b[%dG%s ", side+2, a.paint(dim, "│"))
+		}
+		b.WriteString(a.paint(line.style, line.text))
+		b.WriteString("\x1b[K")
+	}
+
+	hint := " Tab: chats · Esc: console · PgUp/PgDn: scroll · /help · Ctrl+C: quit"
+	if a.scroll > 0 {
+		hint = fmt.Sprintf(" ↑ %d lines below · PgDn", a.scroll)
+	} else if a.busy {
+		hint = " working…"
+	}
+	fmt.Fprintf(&b, "\x1b[%d;1H%s\x1b[K", h-1, a.paint(dim, fit(hint, w-1)))
+
+	label, shown := "> ", a.input
+	if len(a.prompts) > 0 {
+		label = sanitize(a.prompts[0].label) + " "
+		if a.prompts[0].secret {
+			shown = []rune(strings.Repeat("•", len(a.input)))
+		}
+	}
+	label = strings.TrimRight(fit(label, min(width(label), w/2)), "")
+	room := w - width(label) - 1
+	start := 0
+	for width(string(shown[start:a.cursor])) > room {
+		start++
+	}
+	visible := strings.TrimRight(fit(sanitizeInput(shown[start:]), room), " ")
+	col := width(label) + width(string(shown[start:a.cursor])) + 1
+	fmt.Fprintf(&b, "\x1b[%d;1H%s%s\x1b[K\x1b[%d;%dH\x1b[?25h", h, a.paint(cyan+bold, label), visible, h, col)
+	return b.String()
+}
+
+// sanitizeInput keeps one rune per input rune so that the cursor stays in place.
+func sanitizeInput(rs []rune) string {
+	out := make([]rune, len(rs))
+	for i, r := range rs {
+		if r < 0x20 || (r >= 0x7f && r < 0xa0) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
+			r = ' '
+		}
+		out[i] = r
+	}
+	return string(out)
+}

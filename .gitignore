@@ -28,5 +28,6 @@ go.work.sum
 legacy
 .nocompile
 bin
+gitignore
 build.bat
 sumgen.py

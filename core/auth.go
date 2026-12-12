@@ -1,568 +1,540 @@
-//IMPORTANT NOTE: TOX SUPPPORT IS DISABLED, BUT DO NOT REMOVE THE COMMENTED CODE FRAGMENTS!!!
+// IMPORTANT NOTE: TOX SUPPPORT IS DISABLED, BUT DO NOT REMOVE THE COMMENTED CODE FRAGMENTS!!!
 package core
 
 import (
-    "crypto/aes"
-    "crypto/cipher"
-    "crypto/rand"
-    "database/sql"
-    "encoding/json"
-    "fmt"
-    "io"
-    "os"
-    "path/filepath"
-    "time"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
 
-    "golang.org/x/crypto/argon2"
-    _ "modernc.org/sqlite"
+	"golang.org/x/crypto/argon2"
+	_ "modernc.org/sqlite"
+
+	"gramium/internal/safe"
+)
+
+const (
+	MethodPassword      = 1
+	MethodLoginPassword = 2
+	MethodSeed          = 3
+
+	MinPasswordLength = 8
+
+	authMetaSuffix = ".meta"
+	lockSuffix     = ".lock"
+	backupSuffix   = ".bak"
+	workDirPrefix  = ".work-"
+	saltLength     = 16
 )
 
 type AuthConfig struct {
-    SaltLength int
-    KeyLength  int
-    Time       uint32
-    Memory     uint32
-    Threads    uint8
+	SaltLength int
+	KeyLength  int
+	Time       uint32
+	Memory     uint32
+	Threads    uint8
 }
 
+// DefaultAuthConfig must stay unchanged: existing databases are encrypted with it.
 func DefaultAuthConfig() AuthConfig {
-    return AuthConfig{
-        SaltLength: 16,
-        KeyLength:  32,
-        Time:       2,
-        Memory:     64 * 1024,
-        Threads:    4,
-    }
+	return AuthConfig{
+		SaltLength: saltLength,
+		KeyLength:  32,
+		Time:       2,
+		Memory:     64 * 1024,
+		Threads:    4,
+	}
 }
 
+// AuthManager owns the encrypted database file: salt(16) | nonce(12) | AES-256-GCM ciphertext.
+// While open, a plaintext working copy lives in a private directory next to it.
 type AuthManager struct {
-    config   AuthConfig
-    dbPath   string
-    tempPath string
-    password string
-    db       *sql.DB
-    privKey  []byte
+	config AuthConfig
+	dbPath string
 
-    //TOX DISABLED!!!
-    //
-    //toxKey   []byte
-    //toxSave  []byte
-    //
-    //TOX DISABLED!!!
-}
+	mu      sync.Mutex
+	unlock  func()
+	workDir string
+	db      *sql.DB
+	key     []byte
+	salt    []byte
 
-func NewAuthManager(dbPath string) *AuthManager {
-    return &AuthManager{
-        config:   DefaultAuthConfig(),
-        dbPath:   dbPath,
-        tempPath: "",
-        password: "",
-        db:       nil,
-    }
+	//TOX DISABLED!!!
+	//
+	//toxKey   []byte
+	//toxSave  []byte
+	//
+	//TOX DISABLED!!!
 }
 
 type AuthMeta struct {
-    Method int `json:"method"`
+	Method int `json:"method"`
 }
 
-const authMetaSuffix = ".meta"
+func NewAuthManager(dbPath string) *AuthManager {
+	return &AuthManager{config: DefaultAuthConfig(), dbPath: dbPath}
+}
+
+// Lock prevents a second process from using the same data directory.
+func (am *AuthManager) Lock() error {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	return am.lockLocked()
+}
+
+func (am *AuthManager) lockLocked() error {
+	if am.unlock != nil {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(am.dbPath), 0700); err != nil {
+		return err
+	}
+	unlock, err := safe.Lock(am.dbPath + lockSuffix)
+	if err != nil {
+		return err
+	}
+	am.unlock = unlock
+	// Plaintext copies left by a crashed run. Safe to delete while we hold the lock.
+	stale, _ := filepath.Glob(filepath.Join(filepath.Dir(am.dbPath), workDirPrefix+"*"))
+	for _, dir := range stale {
+		os.RemoveAll(dir)
+	}
+	return nil
+}
 
 func (am *AuthManager) SaveAuthMeta(method int) error {
-    meta := AuthMeta{Method: method}
-    data, err := json.Marshal(meta)
-    if err != nil {
-        return err
-    }
-    return os.WriteFile(am.dbPath+authMetaSuffix, data, 0600)
+	data, err := json.Marshal(AuthMeta{Method: method})
+	if err != nil {
+		return err
+	}
+	return safe.WriteFile(am.dbPath+authMetaSuffix, data, 0600)
 }
 
 func (am *AuthManager) LoadAuthMeta() (int, error) {
-    data, err := os.ReadFile(am.dbPath + authMetaSuffix)
-    if err != nil {
-        return 0, err
-    }
-    var meta AuthMeta
-    if err := json.Unmarshal(data, &meta); err != nil {
-        return 0, err
-    }
-    return meta.Method, nil
+	data, err := os.ReadFile(am.dbPath + authMetaSuffix)
+	if err != nil {
+		return 0, err
+	}
+	var meta AuthMeta
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return 0, err
+	}
+	// Older builds accepted "4", which produced an empty password.
+	if meta.Method < MethodPassword || meta.Method > 4 {
+		return 0, fmt.Errorf("unknown authentication method %d", meta.Method)
+	}
+	return meta.Method, nil
 }
 
 func (am *AuthManager) AuthMetaExists() bool {
-    _, err := os.Stat(am.dbPath + authMetaSuffix)
-    return err == nil
-}
-
-func (am *AuthManager) zeroSensitiveData() {
-    if am.privKey != nil {
-        for i := range am.privKey {
-            am.privKey[i] = 0
-        }
-        am.privKey = nil
-    }
-    am.password = ""
-}
-
-func (am *AuthManager) generateSalt() ([]byte, error) {
-    salt := make([]byte, am.config.SaltLength)
-    _, err := rand.Read(salt)
-    return salt, err
+	_, err := os.Stat(am.dbPath + authMetaSuffix)
+	return err == nil
 }
 
 func (am *AuthManager) deriveKey(password string, salt []byte) []byte {
-    return argon2.IDKey(
-        []byte(password),
-        salt,
-        am.config.Time,
-        am.config.Memory,
-        am.config.Threads,
-        uint32(am.config.KeyLength),
-    )
+	return argon2.IDKey([]byte(password), salt,
+		am.config.Time, am.config.Memory, am.config.Threads, uint32(am.config.KeyLength))
 }
 
-func (am *AuthManager) encryptFile(srcPath, dstPath string, password string) error {
-    plaintext, err := os.ReadFile(srcPath)
-    if err != nil {
-        return err
-    }
-
-    salt, err := am.generateSalt()
-    if err != nil {
-        return err
-    }
-
-    key := am.deriveKey(password, salt)
-    block, err := aes.NewCipher(key)
-    if err != nil {
-        return err
-    }
-    gcm, err := cipher.NewGCM(block)
-    if err != nil {
-        return err
-    }
-    nonce := make([]byte, gcm.NonceSize())
-    if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-        return err
-    }
-    ciphertext := gcm.Seal(nonce, nonce, plaintext, nil)
-
-    out := make([]byte, len(salt)+len(ciphertext))
-    copy(out[:len(salt)], salt)
-    copy(out[len(salt):], ciphertext)
-
-    return os.WriteFile(dstPath, out, 0600)
+func newGCM(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
 }
 
-func (am *AuthManager) decryptFile(srcPath, dstPath string, password string) error {
-    data, err := os.ReadFile(srcPath)
-    if err != nil {
-        return err
-    }
-    if len(data) < am.config.SaltLength {
-        return fmt.Errorf("file corrupted")
-    }
-    salt := data[:am.config.SaltLength]
-    ciphertextWithNonce := data[am.config.SaltLength:]
-
-    key := am.deriveKey(password, salt)
-    block, err := aes.NewCipher(key)
-    if err != nil {
-        return err
-    }
-    gcm, err := cipher.NewGCM(block)
-    if err != nil {
-        return err
-    }
-    nonceSize := gcm.NonceSize()
-    if len(ciphertextWithNonce) < nonceSize {
-        return fmt.Errorf("file corrupted")
-    }
-    nonce := ciphertextWithNonce[:nonceSize]
-    ciphertext := ciphertextWithNonce[nonceSize:]
-
-    plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
-    if err != nil {
-        return fmt.Errorf("invalid password or corrupted file")
-    }
-    return os.WriteFile(dstPath, plaintext, 0600)
+// writeEncrypted atomically writes plaintext with a fresh random nonce.
+func writeEncrypted(path string, plaintext, key, salt []byte) error {
+	gcm, err := newGCM(key)
+	if err != nil {
+		return err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return err
+	}
+	out := append(append([]byte{}, salt...), nonce...)
+	return safe.WriteFile(path, gcm.Seal(out, nonce, plaintext, nil), 0600)
 }
 
+func (am *AuthManager) readEncrypted(password string) (plaintext, key, salt []byte, err error) {
+	data, err := os.ReadFile(am.dbPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(data) < saltLength+12+16 {
+		return nil, nil, nil, errors.New("database file is corrupted")
+	}
+	salt = append([]byte{}, data[:saltLength]...)
+	key = am.deriveKey(password, salt)
+	gcm, err := newGCM(key)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	n := gcm.NonceSize()
+	plaintext, err = gcm.Open(nil, data[saltLength:saltLength+n], data[saltLength+n:], nil)
+	if err != nil {
+		return nil, nil, nil, errors.New("invalid password or corrupted file")
+	}
+	return plaintext, key, salt, nil
+}
+
+// openPlain opens a single-connection SQLite handle. One connection serialises all access.
+func openPlain(path string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("PRAGMA secure_delete = ON"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+// CreateDatabase writes a new encrypted database. It never overwrites an existing one.
 func (am *AuthManager) CreateDatabase(password string, meta *PeerMeta, method int) error {
-    if err := am.SaveAuthMeta(method); err != nil {
-        return fmt.Errorf("failed to save meta file: %w", err)
-    }
-    tempFile, err := os.CreateTemp("", "gramium_*.db")
-    if err != nil {
-        return fmt.Errorf("failed to create temporary file: %w", err)
-    }
-    tempPath := tempFile.Name()
-    tempFile.Close()
-    defer os.Remove(tempPath)
+	if method < MethodPassword || method > MethodSeed {
+		return fmt.Errorf("unknown authentication method %d", method)
+	}
+	if len(password) < MinPasswordLength {
+		return fmt.Errorf("password must be at least %d characters", MinPasswordLength)
+	}
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	if err := am.lockLocked(); err != nil {
+		return err
+	}
+	if _, err := os.Stat(am.dbPath); err == nil {
+		return errors.New("database already exists")
+	}
 
-    db, err := sql.Open("sqlite", tempPath)
-    if err != nil {
-        return fmt.Errorf("failed to open temporary database: %w", err)
-    }
-    defer db.Close()
-    //TOX DISABLED!!!
-    //
-    //THOSE COLONS DELETED:
-    //tox_key BLOB
-    //tox_save BLOB
-    //
-    //TOX DISABLED!!!
+	dir, err := os.MkdirTemp(filepath.Dir(am.dbPath), workDirPrefix+"*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "db")
 
-    _, err = db.Exec(`
-        CREATE TABLE auth (
-            id INTEGER PRIMARY KEY,
-            username TEXT UNIQUE,
-            display_name TEXT,
-            bio TEXT,
-            avatar_hash TEXT,
-            client_name TEXT,
-            client_version TEXT,
-            client_os TEXT,
-            status TEXT,
-            features TEXT,
-            created_at INTEGER,
-            privkey BLOB
-        );
-        CREATE TABLE contacts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            peer_id TEXT UNIQUE,
-            tox_id TEXT UNIQUE,
-            username TEXT,
-            display_name TEXT,
-            bio TEXT,
-            avatar_hash TEXT,
-            client_name TEXT,
-            client_version TEXT,
-            client_os TEXT,
-            status TEXT,
-            features TEXT,
-            last_seen INTEGER,
-            tox_meta_sent BOOLEAN DEFAULT 0
-        );
-        CREATE TABLE messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            contact_id INTEGER,
-            is_outgoing BOOLEAN,
-            message TEXT,
-            timestamp INTEGER,
-            protocol TEXT,
-            hash TEXT,          
-            prev_hash TEXT,
-            FOREIGN KEY(contact_id) REFERENCES contacts(id)
-        );
-        CREATE TABLE bootstrap_peers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            address TEXT UNIQUE,
-            added_at INTEGER
-        );
-    `)
+	db, err := openPlain(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	//TOX DISABLED!!!
+	//
+	//THOSE COLONS DELETED:
+	//tox_key BLOB
+	//tox_save BLOB
+	//
+	//TOX DISABLED!!!
 
-    defaultPeers := []string{
-        "/ip4/104.131.131.82/tcp/4001/p2p/QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ",
-        "/ip4/104.236.179.241/tcp/4001/p2p/QmSoLPppuBtQSGwKDZT2M73ULpjvfd3aZ6ha4oFGL1KrGM",
-        "/ip4/128.199.219.111/tcp/4001/p2p/QmSoLSafTMBsPKadTEgaXctDQVcqN88CNLHXMkTNwMKPnu",
-        "/ip4/104.236.76.40/tcp/4001/p2p/QmSoLV4Bbm51jM9C4gDYZQ9Cy3U6aXMJDAbzgu2fzaDs64",
-        "/ip4/178.62.158.247/tcp/4001/p2p/QmSoLer265NRgSp2LA3dPaeykiS1J6DifTC88f5uVQKNAd",
-        "/ip4/144.76.46.99/tcp/4001/p2p/QmSoLpPVmHKQ4XTPdz8tjDFgdeRWkpZd8ZkvWLxqR9jt2a",
-        "/ip4/138.201.67.219/tcp/4001/p2p/QmSoLSafTMBsPKadTEgaXctDQVcqN88CNLHXMkTNwMKPnu",
-        "/ip6/2604:a880:1:20::203:d001/tcp/4001/p2p/QmSoLPppuBtQSGwKDZT2M73ULpjvfd3aZ6ha4oFGL1KrGM",
-        "/ip6/2400:6180:0:d0::151:6001/tcp/4001/p2p/QmSoLSafTMBsPKadTEgaXctDQVcqN88CNLHXMkTNwMKPnu",
-        "/ip6/2604:a880:800:10::4a:5001/tcp/4001/p2p/QmSoLV4Bbm51jM9C4gDYZQ9Cy3U6aXMJDAbzgu2fzaDs64",
-        "/ip6/2a03:b0c0:0:1010::23:1001/tcp/4001/p2p/QmSoLer265NRgSp2LA3dPaeykiS1J6DifTC88f5uVQKNAd",
-        "/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
-        "/dnsaddr/bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa",
-        "/dnsaddr/bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
-        "/dnsaddr/bootstrap.libp2p.io/p2p/QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt",
-    }
-    for _, addr := range defaultPeers {
-        _, err = db.Exec("INSERT OR IGNORE INTO bootstrap_peers (address, added_at) VALUES (?, ?)", addr, time.Now().Unix())
-        if err != nil {
-            fmt.Println("[WARN] Failed to insert default bootstrap peer:", err)
-        }
-    }
-    if err != nil {
-        return fmt.Errorf("failed to create tables: %w", err)
-    }
+	if err := migrate(db); err != nil {
+		return fmt.Errorf("failed to create tables: %w", err)
+	}
+	featuresJSON, _ := json.Marshal(meta.Features)
+	if _, err := db.Exec(`
+        INSERT INTO auth (id, username, display_name, bio, avatar_hash, client_name, client_version, client_os, status, features, created_at)
+        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		meta.Username, meta.DisplayName, meta.Bio, meta.AvatarHash,
+		meta.ClientName, meta.ClientVersion, meta.ClientOS, meta.Status, string(featuresJSON), time.Now().Unix()); err != nil {
+		return fmt.Errorf("failed to save metadata: %w", err)
+	}
+	if err := db.Close(); err != nil {
+		return err
+	}
 
-    featuresJSON, _ := json.Marshal(meta.Features)
-    _, err = db.Exec(`
-        INSERT INTO auth (username, display_name, bio, avatar_hash, client_name, client_version, client_os, status, features, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `, meta.Username, meta.DisplayName, meta.Bio, meta.AvatarHash,
-        meta.ClientName, meta.ClientVersion, meta.ClientOS, meta.Status, string(featuresJSON), time.Now().Unix())
-    if err != nil {
-        return fmt.Errorf("failed to save metadata: %w", err)
-    }
-
-    db.Close()
-
-    err = am.encryptFile(tempPath, am.dbPath, password)
-    if err != nil {
-        return fmt.Errorf("failed to encrypt database: %w", err)
-    }
-
-    fmt.Println("[OK] Database created and encrypted")
-    return nil
-}
-
-func (am *AuthManager) ExportDecryptedDatabase(password string, outputPath string) error {
-    if _, err := os.Stat(am.dbPath); os.IsNotExist(err) {
-        return fmt.Errorf("database not found: %s", am.dbPath)
-    }
-
-    dir := filepath.Dir(outputPath)
-    if err := os.MkdirAll(dir, 0700); err != nil {
-        return fmt.Errorf("failed to create output directory: %w", err)
-    }
-
-    err := am.decryptFile(am.dbPath, outputPath, password)
-    if err != nil {
-        return fmt.Errorf("failed to decrypt database: %w", err)
-    }
-
-    return nil
-}
-
-func (am *AuthManager) PurgeDatabase(password string) error {
-    if _, err := os.Stat(am.dbPath); os.IsNotExist(err) {
-        return fmt.Errorf("database not found")
-    }
-
-    tempFile, err := os.CreateTemp("", "gramium_purge_check_*.db")
-    if err != nil {
-        return fmt.Errorf("failed to create temporary file: %w", err)
-    }
-    tempPath := tempFile.Name()
-    tempFile.Close()
-    defer os.Remove(tempPath)
-
-    if err := am.decryptFile(am.dbPath, tempPath, password); err != nil {
-        return fmt.Errorf("invalid password: %w", err)
-    }
-
-    filesToRemove := []string{
-        am.dbPath,
-        am.dbPath + ".enc",
-        am.tempPath,
-        filepath.Join(filepath.Dir(am.dbPath), "meta.json"),
-        filepath.Join(filepath.Dir(am.dbPath), "gramium.log"),
-    }
-
-    var removeErr error
-    for _, f := range filesToRemove {
-        if _, err := os.Stat(f); err == nil {
-            if err := os.Remove(f); err != nil {
-                removeErr = fmt.Errorf("failed to delete %s: %w", f, err)
-            }
-        }
-    }
-
-    am.db = nil
-    am.tempPath = ""
-    am.password = ""
-    am.privKey = nil
-
-    //TOX DISABLED!!!
-    //
-    //am.toxKey = nil
-    //am.toxSave = nil
-    //
-    //TOX DISABLED!!!
-
-    am.zeroSensitiveData()
-    
-    if removeErr != nil {
-        return fmt.Errorf("partial removal: %w", removeErr)
-    }
-
-    return nil
+	plain, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	salt := make([]byte, saltLength)
+	if _, err := rand.Read(salt); err != nil {
+		return err
+	}
+	// The method file goes first: a database without it cannot be opened from the CLI.
+	if err := am.SaveAuthMeta(method); err != nil {
+		return fmt.Errorf("failed to save meta file: %w", err)
+	}
+	if err := writeEncrypted(am.dbPath, plain, am.deriveKey(password, salt), salt); err != nil {
+		return fmt.Errorf("failed to encrypt database: %w", err)
+	}
+	return nil
 }
 
 func (am *AuthManager) OpenDatabase(password string) (*sql.DB, *PeerMeta, error) {
-    if _, err := os.Stat(am.dbPath); os.IsNotExist(err) {
-        return nil, nil, fmt.Errorf("database not found: %s", am.dbPath)
-    }
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	if am.db != nil {
+		return nil, nil, errors.New("database is already open")
+	}
+	if err := am.lockLocked(); err != nil {
+		return nil, nil, err
+	}
+	plain, key, salt, err := am.readEncrypted(password)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to decrypt database: %w", err)
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(am.dbPath), workDirPrefix+"*")
+	if err != nil {
+		return nil, nil, err
+	}
+	var db *sql.DB
+	ok := false
+	defer func() {
+		if !ok {
+			if db != nil {
+				db.Close()
+			}
+			os.RemoveAll(dir)
+		}
+	}()
 
-    tempFile, err := os.CreateTemp("", "gramium_decrypted_*.db")
-    if err != nil {
-        return nil, nil, fmt.Errorf("failed to create temporary file: %w", err)
-    }
-    am.tempPath = tempFile.Name()
-    tempFile.Close()
+	path := filepath.Join(dir, "db")
+	if err := os.WriteFile(path, plain, 0600); err != nil {
+		return nil, nil, err
+	}
+	if db, err = openPlain(path); err != nil {
+		return nil, nil, fmt.Errorf("failed to open database: %w", err)
+	}
 
-    err = am.decryptFile(am.dbPath, am.tempPath, password)
-    if err != nil {
-        os.Remove(am.tempPath)
-        am.tempPath = ""
-        return nil, nil, fmt.Errorf("failed to decrypt database: %w", err)
-    }
+	var version int
+	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return nil, nil, err
+	}
+	if version > schemaVersion {
+		return nil, nil, errors.New("database was created by a newer Gramium version")
+	}
+	if version < schemaVersion {
+		// Keep the untouched encrypted file in case the migration goes wrong.
+		old, err := os.ReadFile(am.dbPath)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := safe.WriteFile(am.dbPath+backupSuffix, old, 0600); err != nil {
+			return nil, nil, fmt.Errorf("failed to back up database: %w", err)
+		}
+	}
+	if err := migrate(db); err != nil {
+		return nil, nil, fmt.Errorf("failed to migrate database: %w", err)
+	}
 
-    db, err := sql.Open("sqlite", am.tempPath)
-    if err != nil {
-        os.Remove(am.tempPath)
-        am.tempPath = ""
-        return nil, nil, fmt.Errorf("failed to open temporary database: %w", err)
-    }
+	meta := &PeerMeta{}
+	var username, displayName, bio, avatarHash, clientName, clientVersion, clientOS, status, features sql.NullString
+	if err := db.QueryRow(`
+        SELECT username, display_name, bio, avatar_hash, client_name, client_version, client_os, status, features
+        FROM auth LIMIT 1`).Scan(&username, &displayName, &bio, &avatarHash,
+		&clientName, &clientVersion, &clientOS, &status, &features); err != nil {
+		return nil, nil, fmt.Errorf("failed to read metadata: %w", err)
+	}
+	meta.Username, meta.DisplayName, meta.Bio, meta.AvatarHash = username.String, displayName.String, bio.String, avatarHash.String
+	meta.ClientName, meta.ClientVersion, meta.ClientOS, meta.Status = clientName.String, clientVersion.String, clientOS.String, status.String
+	if features.String != "" {
+		json.Unmarshal([]byte(features.String), &meta.Features)
+	}
 
-    var count int
-    err = db.QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='auth'").Scan(&count)
-    if err != nil || count == 0 {
-        db.Close()
-        os.Remove(am.tempPath)
-        am.tempPath = ""
-        return nil, nil, fmt.Errorf("corrupted database or invalid password")
-    }
+	//TOX DISABLED!!!
+	//
+	//var privKey, toxKey, toxSave []byte
+	//am.toxKey = toxKey
+	//am.toxSave = toxSave
+	//
+	//TOX DISABLED!!!
 
-    _, err = db.Exec(`
-        CREATE TABLE IF NOT EXISTS bootstrap_peers (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            address TEXT UNIQUE,
-            added_at INTEGER
-        );
-    `)
-    if err != nil {
-        fmt.Println("[WARN] Could not ensure bootstrap_peers table:", err)
-    }
-    var hasHash, hasPrevHash bool
-    rows, err := db.Query("PRAGMA table_info(messages)")
-    if err == nil {
-        defer rows.Close()
-        for rows.Next() {
-            var cid int
-            var name, ctype string
-            var notnull, dflt, pk int
-            rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk)
-            if name == "hash" {
-                hasHash = true
-            }
-            if name == "prev_hash" {
-                hasPrevHash = true
-            }
-        }
-    }
-    if !hasHash {
-        _, err = db.Exec("ALTER TABLE messages ADD COLUMN hash TEXT")
-        if err != nil {
-            fmt.Println("[WARN] Failed to add hash column:", err)
-        }
-    }
-    if !hasPrevHash {
-        _, err = db.Exec("ALTER TABLE messages ADD COLUMN prev_hash TEXT")
-        if err != nil {
-            fmt.Println("[WARN] Failed to add prev_hash column:", err)
-        }
-    }
-    var username, displayName, bio, avatarHash, clientName, clientVersion, clientOS, status, featuresStr string
-    var createdAt int64
-
-    //TOX DISABLED!!!
-    //
-    //var privKey, toxKey, toxSave []byte
-    //
-    //TOX DISABLED!!!
-    
-    var privKey []byte
-    err = db.QueryRow(`
-        SELECT username, display_name, bio, avatar_hash, client_name, client_version, client_os, status, features, created_at,
-               privkey
-        FROM auth LIMIT 1
-    `).Scan(&username, &displayName, &bio, &avatarHash,
-        &clientName, &clientVersion, &clientOS, &status, &featuresStr, &createdAt,
-        &privKey) //&toxKey, &toxSave(362) AND tox_key, tox_save(358) DELETED
-    if err != nil {
-        db.Close()
-        os.Remove(am.tempPath)
-        am.tempPath = ""
-        return nil, nil, fmt.Errorf("failed to read metadata: %w", err)
-    }
-
-    meta := &PeerMeta{
-        Username:      username,
-        DisplayName:   displayName,
-        Bio:           bio,
-        AvatarHash:    avatarHash,
-        ClientName:    clientName,
-        ClientVersion: clientVersion,
-        ClientOS:      clientOS,
-        Status:        status,
-    }
-    if featuresStr != "" {
-        json.Unmarshal([]byte(featuresStr), &meta.Features)
-    }
-
-    am.privKey = privKey
-
-    //TOX DISABLED!!!
-    //am.toxKey = toxKey
-    //am.toxSave = toxSave
-    //TOX DISABLED!!!
-
-    am.password = password
-    am.db = db
-
-    fmt.Println("[OK] Database opened and decrypted")
-    return db, meta, nil
+	am.db, am.workDir, am.key, am.salt = db, dir, key, salt
+	ok = true
+	return db, meta, nil
 }
 
+// Save encrypts a consistent snapshot of the open database over the database file.
+func (am *AuthManager) Save() error {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	return am.saveLocked()
+}
+
+func (am *AuthManager) saveLocked() error {
+	if am.db == nil {
+		return nil
+	}
+	snap := filepath.Join(am.workDir, "snapshot")
+	os.Remove(snap)
+	defer os.Remove(snap)
+	if _, err := am.db.Exec("VACUUM INTO ?", snap); err != nil {
+		return fmt.Errorf("failed to snapshot database: %w", err)
+	}
+	plain, err := os.ReadFile(snap)
+	if err != nil {
+		return err
+	}
+	return writeEncrypted(am.dbPath, plain, am.key, am.salt)
+}
+
+// CloseDatabase saves, removes the plaintext copy and releases the lock. It is safe to call twice.
 func (am *AuthManager) CloseDatabase() error {
-    if am.db == nil {
-        return nil
-    }
-    if am.tempPath == "" {
-        return nil
-    }
-    if am.password == "" {
-        return fmt.Errorf("password not saved, cannot encrypt database")
-    }
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	var err error
+	if am.db != nil {
+		err = am.saveLocked()
+	}
+	am.releaseLocked()
+	return err
+}
 
-    if err := am.db.Close(); err != nil {
-        return fmt.Errorf("failed to close database: %w", err)
-    }
-    am.db = nil
+func (am *AuthManager) releaseLocked() {
+	if am.db != nil {
+		am.db.Close()
+		am.db = nil
+	}
+	if am.workDir != "" {
+		os.RemoveAll(am.workDir)
+		am.workDir = ""
+	}
+	for i := range am.key {
+		am.key[i] = 0
+	}
+	am.key, am.salt = nil, nil
+	if am.unlock != nil {
+		am.unlock()
+		am.unlock = nil
+	}
+}
 
-    if _, err := os.Stat(am.tempPath); os.IsNotExist(err) {
-        am.tempPath = ""
-        return nil
-    }
+// VerifyPassword checks a password against the database file.
+func (am *AuthManager) VerifyPassword(password string) error {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	if am.key != nil {
+		if subtle.ConstantTimeCompare(am.key, am.deriveKey(password, am.salt)) != 1 {
+			return errors.New("invalid password")
+		}
+		return nil
+	}
+	_, _, _, err := am.readEncrypted(password)
+	return err
+}
 
-    err := am.encryptFile(am.tempPath, am.dbPath, am.password)
-    if err != nil {
-        return fmt.Errorf("failed to encrypt database on close: %w", err)
-    }
+// ChangePassword re-encrypts the open database under a new password and salt.
+func (am *AuthManager) ChangePassword(oldPassword, newPassword string) error {
+	if len(newPassword) < MinPasswordLength {
+		return fmt.Errorf("password must be at least %d characters", MinPasswordLength)
+	}
+	if err := am.VerifyPassword(oldPassword); err != nil {
+		return errors.New("invalid old password")
+	}
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	if am.db == nil {
+		return errors.New("database is not open")
+	}
+	salt := make([]byte, saltLength)
+	if _, err := rand.Read(salt); err != nil {
+		return err
+	}
+	oldKey, oldSalt := am.key, am.salt
+	am.key, am.salt = am.deriveKey(newPassword, salt), salt
+	if err := am.saveLocked(); err != nil {
+		am.key, am.salt = oldKey, oldSalt
+		return fmt.Errorf("failed to re-encrypt: %w", err)
+	}
+	// The backup is still encrypted with the old password.
+	os.Remove(am.dbPath + backupSuffix)
+	return nil
+}
 
-    if err := os.Remove(am.tempPath); err != nil {
-        return fmt.Errorf("failed to remove temporary file: %w", err)
-    }
-    am.tempPath = ""
-    am.password = ""
+// ExportDecryptedDatabase writes an UNENCRYPTED copy, including the private key.
+func (am *AuthManager) ExportDecryptedDatabase(password, outputPath string) error {
+	if err := am.VerifyPassword(password); err != nil {
+		return err
+	}
+	if err := am.Save(); err != nil {
+		return err
+	}
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	plain, _, _, err := am.readEncrypted(password)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(outputPath), 0700); err != nil {
+		return err
+	}
+	return safe.WriteFile(outputPath, plain, 0600)
+}
 
-    am.zeroSensitiveData() 
+// PurgeDatabase deletes all data. Nothing is written back afterwards.
+// Deleted files may still be recoverable from SSDs, snapshots or backups.
+func (am *AuthManager) PurgeDatabase(password string) error {
+	if err := am.VerifyPassword(password); err != nil {
+		return errors.New("invalid password")
+	}
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	if am.db != nil {
+		am.db.Close()
+		am.db = nil
+	}
+	dir := filepath.Dir(am.dbPath)
+	targets := []string{
+		am.dbPath,
+		am.dbPath + authMetaSuffix,
+		am.dbPath + backupSuffix,
+		am.dbPath + ".enc",
+		filepath.Join(dir, "meta.json"),
+		filepath.Join(dir, "gramium.log"),
+		filepath.Join(dir, "decrypted"),
+	}
+	leftovers, _ := filepath.Glob(filepath.Join(dir, ".tmp-*"))
+	var errs []error
+	for _, t := range append(targets, leftovers...) {
+		if err := os.RemoveAll(t); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	//TOX DISABLED!!!
+	//
+	//am.toxKey = nil
+	//am.toxSave = nil
+	//
+	//TOX DISABLED!!!
 
-    fmt.Println("[OK] Database encrypted and saved")
-    return nil
+	am.releaseLocked()
+	os.Remove(am.dbPath + lockSuffix)
+	return errors.Join(errs...)
 }
 
 func (am *AuthManager) GetPrivKey() ([]byte, error) {
-    if am.db == nil {
-        return nil, fmt.Errorf("database is not open")
-    }
-    if am.privKey == nil {
-        return nil, nil
-    }
-    return am.privKey, nil
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	if am.db == nil {
+		return nil, errors.New("database is not open")
+	}
+	var key []byte
+	err := am.db.QueryRow("SELECT privkey FROM auth LIMIT 1").Scan(&key)
+	return key, err
 }
 
 func (am *AuthManager) SetPrivKey(data []byte) error {
-    if am.db == nil {
-        return fmt.Errorf("database is not open")
-    }
-    am.privKey = data
-    _, err := am.db.Exec("UPDATE auth SET privkey = ?", data)
-    return err
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	if am.db == nil {
+		return errors.New("database is not open")
+	}
+	if _, err := am.db.Exec("UPDATE auth SET privkey = ?", data); err != nil {
+		return err
+	}
+	return am.saveLocked()
 }
 
 //TOX DISABLED!!!
@@ -606,28 +578,3 @@ func (am *AuthManager) SetPrivKey(data []byte) error {
 //}
 //
 //TOX DISABLED!!!
-
-func (am *AuthManager) ChangePassword(oldPassword, newPassword string) error {
-    if _, err := os.Stat(am.dbPath); os.IsNotExist(err) {
-        return fmt.Errorf("database not found")
-    }
-    tempFile, err := os.CreateTemp("", "gramium_rekey_*.db")
-    if err != nil {
-        return fmt.Errorf("failed to create temporary file: %w", err)
-    }
-    tempPath := tempFile.Name()
-    tempFile.Close()
-    defer os.Remove(tempPath)
-
-    if err := am.decryptFile(am.dbPath, tempPath, oldPassword); err != nil {
-        return fmt.Errorf("invalid old password: %w", err)
-    }
-    if err := am.encryptFile(tempPath, am.dbPath, newPassword); err != nil {
-        return fmt.Errorf("failed to re-encrypt: %w", err)
-    }
-    if am.password != "" && am.password == oldPassword {
-        am.password = newPassword
-    }
-    fmt.Println("[OK] Password changed successfully")
-    return nil
-}
