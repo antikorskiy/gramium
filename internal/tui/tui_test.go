@@ -27,6 +27,10 @@ func (f *fake) Send(id, text string) error {
 	return nil
 }
 func (f *fake) Command(line string, c Console) (bool, error) {
+	if line == "/who" {
+		c.Print(Info, "current="+c.Current())
+		return false, nil
+	}
 	if line == "/ask" {
 		answer, err := c.Ask("Password:", true)
 		c.Print(Good, "got "+answer)
@@ -150,5 +154,25 @@ func TestRunQuits(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("did not quit")
+	}
+}
+
+func TestCommandKeepsChatAndShowsFullID(t *testing.T) {
+	a := New(&fake{}, false)
+	a.load()
+	press(a, "\t")
+	a.load()
+	press(a, "/who\r")
+	wait(t, func() bool { return strings.Contains(a.render(100, 30), "current=p1") })
+	a.mu.Lock()
+	current := a.current
+	a.mu.Unlock()
+	if current != "p1" {
+		t.Fatalf("chat changed to %q", current)
+	}
+	press(a, "\t")
+	a.load()
+	if frame := a.render(100, 30); !strings.Contains(frame, "Full ID:") || !strings.Contains(frame, "p2") || strings.Contains(frame, "current=p1") {
+		t.Fatalf("%q", frame)
 	}
 }

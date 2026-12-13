@@ -40,6 +40,7 @@ const helpText = `
   PROFILE
     /me                          your ID and profile
     /setmeta <key> <value>       keys: username, display_name, bio, status
+    /header [set <n> <v>|del <n>|clear]  your custom headers, sent to contacts
     /changepass                  change password or login (not for seed phrase)
     /switch <speed|anonymity>    anonymity needs a proxy
     /proxy [url|off]             show, add or remove the saved proxy
@@ -49,6 +50,7 @@ const helpText = `
     /list                        contacts and unknown senders
     /whois <name|id>             details
     /remove <name|id>            delete contact and history
+    /key <name> [new|set <code>|off]  extra shared key for one contact
     /block <name|id>             ignore a peer
     /unblock <name|id>
 
@@ -117,6 +119,8 @@ func (p plainConsole) Print(style tui.Style, text string) {
 	}
 	fmt.Println(text)
 }
+
+func (p plainConsole) Current() string { return "" }
 
 func (p plainConsole) Ask(prompt string, secret bool) (string, error) {
 	if secret {
@@ -286,7 +290,7 @@ func (c *cli) onEvent(e core.Event) {
 		case e.Kind == core.EventMessage:
 			app.Incoming(e.Contact.PeerID, true)
 			if e.Contact.Name == "" {
-				app.Print(tui.Warn, "Message from "+label+". Save: /add <name> "+e.Contact.PeerID)
+				app.Print(tui.Warn, "Message from "+label+"\nSave: /add <name> "+e.Contact.PeerID)
 			}
 		case e.Kind == core.EventWarning:
 			app.Print(style, line)
@@ -313,7 +317,7 @@ func (c *cli) Contacts() ([]tui.Contact, error) {
 	var out []tui.Contact
 	for _, k := range contacts {
 		if k.PeerID != "" {
-			out = append(out, tui.Contact{ID: k.PeerID, Name: k.Label(), Unknown: k.Name == "", Blocked: k.Blocked})
+			out = append(out, tui.Contact{ID: k.PeerID, Name: k.ShortLabel(), Unknown: k.Name == "", Blocked: k.Blocked})
 		}
 	}
 	return out, nil
@@ -575,6 +579,15 @@ func usage(text string) error {
 func (c *cli) run(cmd, rest string) (quit bool, err error) {
 	node := c.node
 	args := strings.Fields(rest)
+	// Inside a chat the contact may be left out.
+	if current := c.con.Current(); current != "" {
+		switch {
+		case cmd == "/add" && len(args) == 1:
+			args = append(args, current)
+		case (cmd == "/whois" || cmd == "/block" || cmd == "/unblock") && len(args) == 0:
+			args = []string{current}
+		}
+	}
 
 	switch cmd {
 	case "/help":
@@ -720,6 +733,19 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 		if !k.LastSeen.IsZero() {
 			c.println("[SEEN]", k.LastSeen.Format("2006-01-02 15:04"))
 		}
+		headers, err := node.ContactHeaders(k.ID)
+		if err != nil {
+			return false, err
+		}
+		for _, h := range headers {
+			c.printf("[HEADER] %s: %s\n", clean(h.Name), clean(h.Value))
+		}
+
+	case "/header":
+		return false, c.header(rest)
+
+	case "/key":
+		return false, c.sharedKey(args)
 
 	case "/remove", "/block", "/unblock":
 		if len(args) != 1 {
@@ -935,5 +961,76 @@ func (c *cli) proxy(args []string) error {
 			conn.Close()
 		}
 	}
+	return nil
+}
+
+// sharedKey shows, creates, stores or removes the pre-shared key of a contact.
+func (c *cli) sharedKey(args []string) error {
+	node := c.node
+	switch {
+	case len(args) == 1:
+		has, err := node.HasSharedKey(args[0])
+		if err != nil {
+			return err
+		}
+		if has {
+			c.println("[INFO] A shared key is set for this contact")
+		} else {
+			c.println("[INFO] No shared key. Create one: /key " + args[0] + " new")
+		}
+	case len(args) == 2 && args[1] == "new":
+		code, err := node.NewSharedKey(args[0])
+		if err != nil {
+			return err
+		}
+		c.println("[OK] Give this code to the contact in person, NOT through any chat:")
+		c.println("    ", code)
+		c.println("[INFO] They run: /key <your name> set <code>. Messages fail until they do.")
+	case len(args) == 3 && args[1] == "set":
+		if err := node.SetSharedKey(args[0], args[2]); err != nil {
+			return err
+		}
+		c.println("[OK] Shared key saved")
+	case len(args) == 2 && args[1] == "off":
+		if err := node.SetSharedKey(args[0], ""); err != nil {
+			return err
+		}
+		c.println("[OK] Shared key removed")
+	default:
+		return usage("/key <name> [new | set <code> | off]")
+	}
+	return nil
+}
+
+// header lists or changes the headers sent to contacts.
+func (c *cli) header(rest string) error {
+	sub, args := cut(rest)
+	name, value := cut(args)
+	switch {
+	case sub == "":
+		headers := c.node.GetMyMeta().Headers
+		if len(headers) == 0 {
+			c.println("[INFO] No headers. Add one: /header set <name> <value>")
+		}
+		for _, h := range headers {
+			c.printf("  %s: %s\n", clean(h.Name), clean(h.Value))
+		}
+		return nil
+	case sub == "set" && name != "" && value != "":
+		if err := c.node.SetHeader(name, unquote(value)); err != nil {
+			return err
+		}
+	case sub == "del" && name != "" && value == "":
+		if err := c.node.SetHeader(name, ""); err != nil {
+			return err
+		}
+	case sub == "clear" && args == "":
+		if err := c.node.ClearHeaders(); err != nil {
+			return err
+		}
+	default:
+		return usage("/header [set <name> <value> | del <name> | clear]")
+	}
+	c.println("[OK] Headers updated; contacts receive them with your next message")
 	return nil
 }

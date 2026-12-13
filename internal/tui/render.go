@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"strings"
+	"time"
 
 	"gramium/internal/safe"
 )
@@ -53,7 +54,27 @@ func sanitize(s string) string { return safe.Text(s, 1<<16) }
 
 type cell struct{ style, text string }
 
+// pinned shows the full ID of an unknown sender above the conversation.
+func (a *App) pinned(w int) []cell {
+	for _, c := range a.contacts {
+		if c.ID != a.current || !c.Unknown || c.ID == "" {
+			continue
+		}
+		lines := []cell{{yellow, "Unknown sender. Full ID:"}}
+		for _, part := range wrap(sanitize(c.ID), w) {
+			lines = append(lines, cell{yellow + bold, part})
+		}
+		return append(lines, cell{dim, "Save: /add <name>"})
+	}
+	return nil
+}
+
 func (a *App) body(w, h int) []cell {
+	top := a.pinned(w)
+	if len(top) >= h {
+		top = top[:h-1]
+	}
+	h -= len(top)
 	var lines []cell
 	if a.current == "" {
 		for _, l := range a.log {
@@ -64,7 +85,23 @@ func (a *App) body(w, h int) []cell {
 	} else {
 		name := a.name(a.current)
 		day := ""
+		// Command output is interleaved with the messages by time.
+		var notes []logLine
+		for _, l := range a.log {
+			if l.view == a.current && !l.at.Before(a.openedAt) {
+				notes = append(notes, l)
+			}
+		}
+		flush := func(before time.Time) {
+			for len(notes) > 0 && (before.IsZero() || notes[0].at.Before(before)) {
+				for _, part := range wrap(sanitize(notes[0].text), w) {
+					lines = append(lines, cell{styleColor[notes[0].style], part})
+				}
+				notes = notes[1:]
+			}
+		}
 		for _, m := range a.messages {
+			flush(m.Time)
 			if d := m.Time.Format("02 Jan 2006"); d != day {
 				day = d
 				lines = append(lines, cell{dim, "── " + d + " ──"})
@@ -82,9 +119,10 @@ func (a *App) body(w, h int) []cell {
 				lines = append(lines, cell{"", "  " + part})
 			}
 		}
-		if len(a.messages) == 0 {
+		if len(a.messages) == 0 && len(notes) == 0 {
 			lines = append(lines, cell{dim, "No messages yet. Type and press Enter."})
 		}
+		flush(time.Time{})
 	}
 	a.scroll = min(a.scroll, max(len(lines)-h, 0))
 	end := len(lines) - a.scroll
@@ -92,7 +130,7 @@ func (a *App) body(w, h int) []cell {
 	for len(lines) < h {
 		lines = append(lines, cell{})
 	}
-	return lines
+	return append(top, lines...)
 }
 
 func (a *App) name(id string) string {

@@ -40,6 +40,8 @@ type Console interface {
 	Print(style Style, text string)
 	// Ask blocks until the user answers. It returns ErrCancelled on Esc or exit.
 	Ask(prompt string, secret bool) (string, error)
+	// Current is the ID of the chat the command was typed in, or empty.
+	Current() string
 }
 
 // Backend is implemented by the application. Methods are called off the UI lock.
@@ -61,6 +63,8 @@ const (
 type logLine struct {
 	style Style
 	text  string
+	view  string // chat that should also show this line
+	at    time.Time
 }
 
 type prompt struct {
@@ -80,6 +84,8 @@ type App struct {
 	log      []logLine
 	unread   map[string]int
 	current  string // contact ID; empty means the console
+	openedAt time.Time
+	cmdView  string // chat the running command was typed in
 	input    []rune
 	cursor   int
 	history  []string
@@ -113,17 +119,34 @@ func signal(c chan struct{}) {
 	}
 }
 
-// Print adds text to the console view.
+// Print adds text to the console. Output of a command is also shown in the chat it was typed in.
 func (a *App) Print(style Style, text string) {
 	a.mu.Lock()
+	view := ""
+	if a.busy {
+		view = a.cmdView
+	}
+	a.addLines(view, style, text)
+	a.mu.Unlock()
+	signal(a.redraw)
+}
+
+// addLines is called with the lock held.
+func (a *App) addLines(view string, style Style, text string) {
+	now := time.Now()
 	for _, line := range strings.Split(strings.TrimRight(text, "\n"), "\n") {
-		a.log = append(a.log, logLine{style, line})
+		a.log = append(a.log, logLine{style, line, view, now})
 	}
 	if len(a.log) > maxLog {
 		a.log = a.log[len(a.log)-maxLog:]
 	}
-	a.mu.Unlock()
-	signal(a.redraw)
+}
+
+// Current implements Console.
+func (a *App) Current() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cmdView
 }
 
 func (a *App) Ask(label string, secret bool) (string, error) {
@@ -186,6 +209,10 @@ func (a *App) load() {
 		a.contacts = contacts
 		if a.current == id {
 			a.messages = messages
+			// A removed contact has no chat any more.
+			if id != "" && !a.has(id) {
+				a.open("")
+			}
 		}
 	}
 	a.mu.Unlock()
@@ -377,6 +404,7 @@ func (a *App) cancelPrompt() {
 
 func (a *App) open(id string) {
 	a.current, a.messages, a.scroll = id, nil, 0
+	a.openedAt = time.Now()
 	delete(a.unread, id)
 	signal(a.refresh)
 }
@@ -393,6 +421,15 @@ func (a *App) cycle(step int) {
 		}
 	}
 	a.open(ids[(at+step+len(ids))%len(ids)])
+}
+
+func (a *App) has(id string) bool {
+	for _, c := range a.contacts {
+		if c.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // submit is called with the lock held.
@@ -412,8 +449,8 @@ func (a *App) submit() {
 		return // keep the input until the running command ends
 	}
 	a.input, a.cursor, a.scroll = nil, 0, 0
-	// Lines that may carry a proxy password are not remembered.
-	if !(strings.HasPrefix(text, "/proxy") && strings.Contains(text, "@")) {
+	// Lines that may carry a proxy password or a shared key are not remembered.
+	if !(strings.HasPrefix(text, "/proxy") && strings.Contains(text, "@")) && !strings.HasPrefix(text, "/key ") {
 		a.history = append(a.history, text)
 		if len(a.history) > maxHistory {
 			a.history = a.history[1:]
@@ -424,23 +461,21 @@ func (a *App) submit() {
 	current := a.current
 	if !strings.HasPrefix(text, "/") {
 		if current == "" {
-			a.log = append(a.log, logLine{Warn, "Press Tab to choose a contact, or type /help"})
+			a.addLines("", Warn, "Press Tab to choose a contact, or type /help")
 			return
 		}
 		go func() {
 			if err := a.backend.Send(current, text); err != nil {
-				a.Print(Bad, err.Error())
 				a.mu.Lock()
-				a.open("")
+				a.addLines(current, Bad, err.Error())
 				a.mu.Unlock()
 			}
 			signal(a.refresh)
 		}()
 		return
 	}
-	// Command output goes to the console, so show it.
-	a.open("")
-	a.busy = true
+	// Stay in the chat; the output appears under its messages.
+	a.busy, a.cmdView = true, current
 	go func() {
 		quit, err := a.backend.Command(text, a)
 		if err != nil {

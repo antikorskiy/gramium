@@ -64,22 +64,32 @@ type Contact struct {
 }
 
 // Label never presents a peer-chosen name as if it were a local contact name.
+// Unknown senders are shown with their full peer ID.
 func (c Contact) Label() string {
-	if c.Name != "" {
-		return c.Name
-	}
+	return c.label(c.PeerID)
+}
+
+// ShortLabel abbreviates the ID for narrow places such as a sidebar.
+func (c Contact) ShortLabel() string {
 	short := c.PeerID
 	if len(short) > 8 {
 		short = "…" + short[len(short)-8:]
+	}
+	return c.label(short)
+}
+
+func (c Contact) label(id string) string {
+	if c.Name != "" {
+		return c.Name
 	}
 	claimed := c.DisplayName
 	if claimed == "" {
 		claimed = c.Username
 	}
 	if claimed != "" {
-		return fmt.Sprintf("unknown ~%s (%s)", claimed, short)
+		return fmt.Sprintf("unknown ~%s (%s)", claimed, id)
 	}
-	return fmt.Sprintf("unknown (%s)", short)
+	return fmt.Sprintf("unknown (%s)", id)
 }
 
 const baseSchema = `
@@ -138,6 +148,12 @@ func hasColumn(tx *sql.Tx, table, column string) (bool, error) {
 }
 
 func migrate(db *sql.DB) error {
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS contact_headers (contact_id INTEGER PRIMARY KEY, data TEXT NOT NULL)"); err != nil {
+		return err
+	}
+	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS contact_keys (peer_id TEXT PRIMARY KEY, psk BLOB NOT NULL)"); err != nil {
+		return err
+	}
 	// Added without a schema bump: rerunning the name migration on a version 2 database is unsafe.
 	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"); err != nil {
 		return err
@@ -427,6 +443,12 @@ func (n *Node) RemoveContact(identifier string) error {
 	if _, err := tx.Exec("DELETE FROM messages WHERE contact_id = ?", c.ID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec("DELETE FROM contact_keys WHERE peer_id = ?", c.PeerID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM contact_headers WHERE contact_id = ?", c.ID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec("DELETE FROM contacts WHERE id = ?", c.ID); err != nil {
 		return err
 	}
@@ -492,7 +514,10 @@ func (n *Node) updateContactMeta(contactID int64, m *PeerMeta) error {
 		safe.Text(m.Username, 64), safe.Text(m.DisplayName, 64), safe.Text(m.Bio, 512), safe.Text(m.AvatarHash, 128),
 		safe.Text(m.ClientName, 32), safe.Text(m.ClientVersion, 32), safe.Text(m.ClientOS, 32),
 		safe.Text(m.Status, 64), string(featuresJSON), time.Now().Unix(), contactID)
-	return err
+	if err != nil {
+		return err
+	}
+	return n.storeContactHeaders(contactID, m.Headers)
 }
 
 // ---- messages ----

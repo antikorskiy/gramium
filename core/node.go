@@ -1,4 +1,4 @@
-// IMPORTANT NOTE: TOX SUPPPORT IS DISABLED, BUT DO NOT REMOVE THE COMMENTED CODE FRAGMENTS!!!
+﻿// IMPORTANT NOTE: TOX SUPPPORT IS DISABLED, BUT DO NOT REMOVE THE COMMENTED CODE FRAGMENTS!!!
 package core
 
 import (
@@ -58,6 +58,7 @@ type PeerMeta struct {
 	ClientOS      string   `json:"client_os,omitempty"`
 	Status        string   `json:"status"`
 	Features      []string `json:"features,omitempty"`
+	Headers       []Header `json:"headers,omitempty"`
 }
 
 type EventKind int
@@ -170,6 +171,9 @@ func NewNode(cfg *Config, password string) (_ *Node, err error) {
 	}
 	dial, err := proxyDial(n.proxyURL)
 	if err != nil {
+		return nil, err
+	}
+	if err = n.loadHeaders(); err != nil {
 		return nil, err
 	}
 	if err = n.loadOrGenerateKeys(); err != nil {
@@ -362,10 +366,9 @@ func (n *Node) startNetwork(mode string, dial safe.DialFunc) (host.Host, *dht.Ip
 		return nil, nil, err
 	}
 	close(ready)
-	h.SetStreamHandler(protocolV1, n.handleStream)
-	h.SetStreamHandler(protocolV2, n.handleStream)
+	h.SetStreamHandler(protocolID, n.handleStream)
 
-	kad, err := dht.New(n.ctx, h, dhtOpts...)
+	kad, err := dht.New(h, dhtOpts...)
 	if err != nil {
 		h.Close()
 		return nil, nil, err

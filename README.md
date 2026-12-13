@@ -12,7 +12,9 @@ The codebase contains commented fragments related to the **Tox** protocol, but *
 - **Encrypted local storage**: contacts, messages and keys are stored in an SQLite database encrypted with AES-256-GCM.
 - **Three authentication methods**: master password, login + password, BIP-39 seed phrase (12 words).
 - **Offline queue**: undelivered messages are retried every 30 seconds while Gramium runs, for up to 7 days.
-- **Delivery acknowledgements** (protocol `/gramium/1.1.0`).
+- **Delivery acknowledgements** (protocol `/gramium/3.0.0`).
+- **Second encryption layer inside Noise**: X25519 + ML-KEM-1024, identity signatures, AES-256-GCM, 1 KiB padding.
+- **Optional shared key per contact** (`/key`): protects even if the public-key algorithms are broken.
 - **Full-screen terminal UI**: chats, unread counters, colours; no extra programs needed.
 - **Proxy support**: SOCKS5 and HTTP(S) CONNECT for peer connections and `/ip`.
 - **Contacts**: local names that peers cannot change, blocking, rate limits for incoming messages.
@@ -20,6 +22,10 @@ The codebase contains commented fragments related to the **Tox** protocol, but *
 
 ## ⚠️ Privacy limits
 
+- Without `/key`, peer authentication relies on Ed25519, which a large quantum computer could forge.
+- The second layer uses Go standard library algorithms, but its protocol is custom and **not audited**.
+- No layer protects a compromised device.
+- Version 3.0.0 cannot talk to older builds.
 - In `speed` mode, peers and DHT nodes see your IP address.
 - `anonymity` mode requires `--proxy` and does not listen for direct connections. It is **not** an audited anonymity system. Peer ID stays the same, and relays and peers see traffic timing.
 - DNS multiaddresses learned from other peers may be resolved locally, outside the proxy.
@@ -69,7 +75,8 @@ Passwords need at least 8 characters. **A forgotten password or seed phrase cann
 | `Ctrl+L` | Refresh |
 | `Ctrl+C` | Save and quit |
 
-Type text in a chat and press Enter to send. Commands work everywhere. Set `NO_COLOR=1` to disable colours.
+Type text in a chat and press Enter to send. Commands work everywhere and keep the chat open.
+Inside a chat, `/add <name>`, `/whois`, `/block` and `/unblock` apply to that contact. Set `NO_COLOR=1` to disable colours.
 
 Windows needs Windows 10 or later. Linux, macOS, FreeBSD and Termux use any ANSI terminal.
 
@@ -90,10 +97,12 @@ The proxy is stored in the encrypted database and used from the first connection
 | `/help`, `/exit` | Help; save and quit |
 | `/status`, `/addr`, `/ip` | Node status; direct addresses; public IP (ip-api.com, plain HTTP) |
 | `/me`, `/setmeta <key> <value>` | Profile: `username`, `display_name`, `bio`, `status` |
+| `/header [set <name> <value>\|del <name>\|clear]` | Custom headers, sent to contacts. Up to 20; name ≤32, value ≤128 bytes |
 | `/changepass` | Change password or login (methods 1 and 2) |
 | `/switch <speed\|anonymity>` | Network mode |
 | `/add <name> <id>` | Add a contact: peer ID, `gramium:ID` or `/ip4/…/p2p/ID` |
 | `/list`, `/whois <contact>`, `/remove <contact>` | Manage contacts |
+| `/key <contact> [new\|set <code>\|off]` | Shared key; exchange it in person |
 | `/block <contact>`, `/unblock <contact>` | Ignore a peer |
 | `/send <contact> <text>` | Send or queue a message |
 | `/history <contact> [n]`, `/verify` | History; integrity check |

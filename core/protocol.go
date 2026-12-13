@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -23,18 +24,19 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	ma "github.com/multiformats/go-multiaddr"
 
+	"gramium/internal/pq"
 	"gramium/internal/safe"
 )
 
-// 1.0.0: meta line, meta reply, one frame with raw text.
-// 1.1.0: same handshake, one frame with a JSON envelope, then an ACK byte after the receiver saved it.
+// Protocol 3.0.0 runs inside Noise: a second authenticated encryption layer (internal/pq), then, inside it:
+// meta line, meta reply, one frame with a JSON envelope, and an ACK byte after the receiver saved it.
+// Older protocol versions are not accepted, so there is nothing to downgrade to.
 const (
-	protocolV1 protocol.ID = "/gramium/1.0.0"
-	protocolV2 protocol.ID = "/gramium/1.1.0"
+	protocolID protocol.ID = "/gramium/3.0.0"
 
 	MaxMessageSize    = 8192
 	maxFrameSize      = 65536
-	maxHandshakeSize  = 16384
+	maxHandshakeSize  = 32768 // room for the profile and MaxHeaders headers, JSON-escaped
 	StreamTimeout     = 30 * time.Second
 	DeliveryTimeout   = 60 * time.Second
 	MaxStreamsPerPeer = 5
@@ -46,6 +48,82 @@ const (
 	outboxTTL      = 7 * 24 * time.Hour
 	ackByte        = 0x06
 )
+
+// layerConfig builds the second layer for a stream with remote. The expected identity
+// is taken from the peer ID itself, not from what Noise reports.
+func (n *Node) layerConfig(initiator, responder, remote peer.ID) (pq.Config, error) {
+	public, err := remote.ExtractPublicKey()
+	if err != nil {
+		return pq.Config{}, fmt.Errorf("peer ID carries no public key: %w", err)
+	}
+	psk, err := n.sharedKey(remote.String())
+	if err != nil {
+		return pq.Config{}, err
+	}
+	return pq.Config{
+		Context: []byte(string(protocolID) + "|" + initiator.String() + "|" + responder.String()),
+		PSK:     psk,
+		Sign:    n.PrivKey.Sign,
+		Verify: func(msg, sig []byte) bool {
+			ok, err := public.Verify(msg, sig)
+			return ok && err == nil
+		},
+	}, nil
+}
+
+// sharedKey returns the pre-shared key for a peer, or nil if none is set.
+func (n *Node) sharedKey(peerID string) ([]byte, error) {
+	var key []byte
+	err := n.DB.QueryRow("SELECT psk FROM contact_keys WHERE peer_id = ?", peerID).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return key, err
+}
+
+// HasSharedKey reports whether messages with a contact use a pre-shared key.
+func (n *Node) HasSharedKey(identifier string) (bool, error) {
+	c, err := n.FindContact(identifier)
+	if err != nil {
+		return false, err
+	}
+	key, err := n.sharedKey(c.PeerID)
+	return key != nil, err
+}
+
+// NewSharedKey creates and stores a key, returned as text to hand to the contact in person.
+func (n *Node) NewSharedKey(identifier string) (string, error) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return "", err
+	}
+	code := base64.RawURLEncoding.EncodeToString(key)
+	return code, n.SetSharedKey(identifier, code)
+}
+
+// SetSharedKey stores the key received from a contact. An empty code removes it.
+func (n *Node) SetSharedKey(identifier, code string) error {
+	c, err := n.FindContact(identifier)
+	if err != nil {
+		return err
+	}
+	if c.PeerID == "" {
+		return errors.New("contact has no Gramium peer ID")
+	}
+	if code == "" {
+		_, err = n.DB.Exec("DELETE FROM contact_keys WHERE peer_id = ?", c.PeerID)
+	} else {
+		key, decodeErr := base64.RawURLEncoding.DecodeString(code)
+		if decodeErr != nil || len(key) != 32 {
+			return errors.New("invalid key: expected the 43-character code")
+		}
+		_, err = n.DB.Exec("INSERT OR REPLACE INTO contact_keys (peer_id, psk) VALUES (?, ?)", c.PeerID, key)
+	}
+	if err != nil {
+		return err
+	}
+	return n.save()
+}
 
 type envelope struct {
 	ID   string `json:"id"`
@@ -280,8 +358,8 @@ func (n *Node) deliver(c Contact, env envelope) (MessageState, error) {
 		}
 		stop()
 	}
-	// Relayed connections are "transient" and must be allowed explicitly.
-	stream, err := h.NewStream(network.WithUseTransient(ctx, "gramium"), pid, protocolV2, protocolV1)
+	// Relayed connections are "limited" and must be allowed explicitly.
+	stream, err := h.NewStream(network.WithAllowLimitedConn(ctx, "gramium"), pid, protocolID)
 	if err != nil {
 		return StatePending, fmt.Errorf("peer unreachable: %w", err)
 	}
@@ -296,14 +374,21 @@ func (n *Node) deliver(c Contact, env envelope) (MessageState, error) {
 	if err := stream.SetDeadline(time.Now().Add(StreamTimeout)); err != nil {
 		return StatePending, err
 	}
-	if err := writeMeta(stream, n.myMetaCopy()); err != nil {
-		return StatePending, err
-	}
-	remote, err := readMeta(stream)
+	layer, err := n.layerConfig(n.PeerID, pid, pid)
 	if err != nil {
 		return StatePending, err
 	}
-	v2 := stream.Protocol() == protocolV2
+	secure, err := pq.Client(stream, layer)
+	if err != nil {
+		return StatePending, err
+	}
+	if err := writeMeta(secure, n.myMetaCopy()); err != nil {
+		return StatePending, err
+	}
+	remote, err := readMeta(secure)
+	if err != nil {
+		return StatePending, err
+	}
 	// Minimal replies from peers that do not know us carry no name; keep what we have.
 	if remote.Username != "" {
 		if err := n.updateContactMeta(c.ID, remote); err != nil {
@@ -311,27 +396,15 @@ func (n *Node) deliver(c Contact, env envelope) (MessageState, error) {
 		}
 	}
 
-	payload := []byte(env.Text)
-	if v2 {
-		if payload, err = json.Marshal(env); err != nil {
-			return StatePending, err
-		}
-	}
-	// 1.0.0 receivers only unpad a single 1024-byte block.
-	if anonymity && (v2 || len(payload) <= 1020) {
-		if payload, err = safe.Pad(payload); err != nil {
-			return StatePending, err
-		}
-	}
-	if err := writeFrame(stream, payload); err != nil {
+	payload, err := json.Marshal(env)
+	if err != nil {
 		return StatePending, err
 	}
-	if !v2 {
-		ok = true
-		return StateSent, nil
+	if err := writeFrame(secure, payload); err != nil {
+		return StatePending, err
 	}
 	var ack [1]byte
-	if _, err := io.ReadFull(stream, ack[:]); err != nil || ack[0] != ackByte {
+	if _, err := io.ReadFull(secure, ack[:]); err != nil || ack[0] != ackByte {
 		return StatePending, errors.New("peer did not acknowledge the message")
 	}
 	ok = true
@@ -432,37 +505,36 @@ func (n *Node) receive(stream network.Stream, pid peer.ID) error {
 	if err := stream.SetDeadline(now.Add(StreamTimeout)); err != nil {
 		return err
 	}
-	remote, err := readMeta(stream)
+	layer, err := n.layerConfig(pid, n.PeerID, pid)
 	if err != nil {
 		return err
 	}
-	v2 := stream.Protocol() == protocolV2
+	secure, err := pq.Server(stream, layer)
+	if err != nil {
+		return err
+	}
+	remote, err := readMeta(secure)
+	if err != nil {
+		return err
+	}
 	reply := n.myMetaCopy()
 	// Do not hand the profile to strangers.
 	if c.Name == "" {
 		reply = PeerMeta{ClientName: reply.ClientName, ClientVersion: reply.ClientVersion}
 	}
-	if err := writeMeta(stream, reply); err != nil {
+	if err := writeMeta(secure, reply); err != nil {
 		return err
 	}
 
-	max := uint32(MaxMessageSize)
-	if v2 {
-		max = maxFrameSize
-	}
-	frame, err := readFrame(stream, max)
+	frame, err := readFrame(secure, maxFrameSize)
 	if err != nil {
 		return err
 	}
 	env := envelope{}
-	if v2 {
-		if err := json.Unmarshal(safe.Unpad(frame), &env); err != nil {
-			return err
-		}
-	} else {
-		env.Text = strings.ToValidUTF8(string(safe.Unpad(frame)), "�")
+	if err := json.Unmarshal(frame, &env); err != nil {
+		return err
 	}
-	if env.Text == "" || len(env.Text) > 3*MaxMessageSize || len(env.ID) > 64 || (v2 && len(env.Text) > MaxMessageSize) {
+	if env.Text == "" || len(env.Text) > MaxMessageSize || len(env.ID) > 64 {
 		return errors.New("invalid message")
 	}
 
@@ -501,11 +573,9 @@ func (n *Node) receive(stream network.Stream, pid peer.ID) error {
 	if !duplicate {
 		n.emit(Event{Kind: EventMessage, Contact: c, Message: msg})
 	}
-	if v2 {
-		// ACK only after the message is encrypted on disk.
-		if _, err := stream.Write([]byte{ackByte}); err != nil {
-			return err
-		}
+	// ACK only after the message is encrypted on disk.
+	if _, err := secure.Write([]byte{ackByte}); err != nil {
+		return err
 	}
 	return nil
 }
