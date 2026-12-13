@@ -44,3 +44,14 @@ func TestSetHeader(t *testing.T) {
 		t.Fatal("invalid name accepted")
 	}
 }
+
+func FuzzReadHeaders(f *testing.F) {
+	f.Add("Name", "value")
+	f.Fuzz(func(t *testing.T, name, value string) {
+		for _, h := range ReadHeaders([]Header{{name, value}}) {
+			if CheckHeader(h) != nil {
+				t.Fatalf("%q", h)
+			}
+		}
+	})
+}

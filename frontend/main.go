@@ -12,6 +12,7 @@ type options struct {
 	dataDir string
 	mode    string
 	plain   bool
+	port    int
 }
 
 func main() {
@@ -20,9 +21,10 @@ func main() {
 	anonymity := flag.Bool("anonymity", false, "relay-only mode through --proxy (for example Tor)")
 	flag.Bool("cli", true, "run in CLI mode (the only mode until the GUI exists)")
 	plain := flag.Bool("plain", false, "line-by-line interface instead of the full-screen one")
+	port := flag.Int("port", 0, "fixed listening port, for running your own bootstrap node")
 	flag.Parse()
 
-	opts := options{plain: *plain, proxy: *proxy, dataDir: *dataDir, mode: core.ModeSpeed}
+	opts := options{port: *port, plain: *plain, proxy: *proxy, dataDir: *dataDir, mode: core.ModeSpeed}
 	if *anonymity {
 		opts.mode = core.ModeAnonymity
 	}

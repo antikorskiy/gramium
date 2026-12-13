@@ -19,6 +19,7 @@ const (
 	Warn
 	Bad
 	Dim
+	QR // black on white; never wrapped
 )
 
 type Contact struct {
@@ -27,6 +28,15 @@ type Contact struct {
 	Unknown bool
 	Blocked bool
 }
+
+// Line is one row of the metrics view.
+type Line struct {
+	Style Style
+	Text  string
+}
+
+// metricsView is the ID of the metrics view; no contact can have it.
+const metricsView = "\x00metrics"
 
 type Message struct {
 	Outgoing bool
@@ -49,6 +59,7 @@ type Backend interface {
 	Contacts() ([]Contact, error)
 	History(id string) ([]Message, error)
 	Status() []string
+	Metrics() []Line
 	Send(id, text string) error // must not wait for delivery
 	Command(line string, c Console) (quit bool, err error)
 }
@@ -81,6 +92,7 @@ type App struct {
 	contacts []Contact
 	messages []Message
 	status   []string
+	metrics  []Line
 	log      []logLine
 	unread   map[string]int
 	current  string // contact ID; empty means the console
@@ -198,8 +210,12 @@ func (a *App) load() {
 
 	contacts, err := a.backend.Contacts()
 	var messages []Message
-	if err == nil && id != "" {
+	if err == nil && id != "" && id != metricsView {
 		messages, err = a.backend.History(id)
+	}
+	var metrics []Line
+	if id == metricsView {
+		metrics = a.backend.Metrics()
 	}
 	status := a.backend.Status()
 
@@ -208,9 +224,9 @@ func (a *App) load() {
 	if err == nil {
 		a.contacts = contacts
 		if a.current == id {
-			a.messages = messages
+			a.messages, a.metrics = messages, metrics
 			// A removed contact has no chat any more.
-			if id != "" && !a.has(id) {
+			if id != "" && id != metricsView && !a.has(id) {
 				a.open("")
 			}
 		}
@@ -222,8 +238,8 @@ func (a *App) load() {
 // Run draws the interface and handles input until the user quits.
 func (a *App) Run(in io.Reader, out io.Writer, size func() (int, int, error)) error {
 	// Alternate screen and bracketed paste; both are undone on return.
-	io.WriteString(out, "\x1b[?1049h\x1b[?2004h")
-	defer io.WriteString(out, "\x1b[0m\x1b[?2004l\x1b[?1049l\x1b[?25h")
+	io.WriteString(out, "\x1b[?1049h\x1b[?2004h\x1b[?1007h")
+	defer io.WriteString(out, "\x1b[0m\x1b[?2004l\x1b[?1007l\x1b[?1049l\x1b[?25h")
 	defer a.Close()
 
 	chunks := make(chan []byte)
@@ -349,11 +365,15 @@ func (a *App) handle(k key) bool {
 		}
 		a.input = append(a.input[:i], a.input[a.cursor:]...)
 		a.cursor = i
-	case keyUp, keyDown:
+	case keyUp:
+		a.scrollBy(1)
+	case keyDown:
+		a.scrollBy(-1)
+	case keyHistoryBack, keyHistoryForward:
 		if asking != nil || len(a.history) == 0 {
 			return false
 		}
-		if k.code == keyUp {
+		if k.code == keyHistoryBack {
 			a.histPos = max(a.histPos-1, 0)
 		} else {
 			a.histPos = min(a.histPos+1, len(a.history))
@@ -364,9 +384,9 @@ func (a *App) handle(k key) bool {
 		}
 		a.cursor = len(a.input)
 	case keyPageUp:
-		a.scroll += 10
+		a.scrollBy(10)
 	case keyPageDown:
-		a.scroll = max(a.scroll-10, 0)
+		a.scrollBy(-10)
 	case keyTab:
 		a.cycle(1)
 	case keyBackTab:
@@ -388,6 +408,15 @@ func (a *App) handle(k key) bool {
 	return false
 }
 
+// scrollBy moves the view up for a positive number of lines. Chats are measured
+// from the bottom, metrics from the top. The renderer limits the far end.
+func (a *App) scrollBy(lines int) {
+	if a.current == metricsView {
+		lines = -lines
+	}
+	a.scroll = max(a.scroll+lines, 0)
+}
+
 func (a *App) insert(r rune) {
 	if len(a.input) >= 4096 {
 		return
@@ -403,14 +432,14 @@ func (a *App) cancelPrompt() {
 }
 
 func (a *App) open(id string) {
-	a.current, a.messages, a.scroll = id, nil, 0
+	a.current, a.messages, a.metrics, a.scroll = id, nil, nil, 0
 	a.openedAt = time.Now()
 	delete(a.unread, id)
 	signal(a.refresh)
 }
 
 func (a *App) cycle(step int) {
-	ids := []string{""}
+	ids := []string{"", metricsView}
 	for _, c := range a.contacts {
 		ids = append(ids, c.ID)
 	}
@@ -449,6 +478,14 @@ func (a *App) submit() {
 		return // keep the input until the running command ends
 	}
 	a.input, a.cursor, a.scroll = nil, 0, 0
+	// Command output belongs to the console, not to the metrics view.
+	if a.current == metricsView {
+		a.open("")
+		if !strings.HasPrefix(text, "/") {
+			a.addLines("", Warn, "Press Tab to choose a contact, or type /help")
+			return
+		}
+	}
 	// Lines that may carry a proxy password or a shared key are not remembered.
 	if !(strings.HasPrefix(text, "/proxy") && strings.Contains(text, "@")) && !strings.HasPrefix(text, "/key ") {
 		a.history = append(a.history, text)

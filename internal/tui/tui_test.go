@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +22,9 @@ func (f *fake) History(string) ([]Message, error) {
 	return []Message{{Text: "hi \x1b]0;evil\x07 there", Time: time.Unix(0, 0)}}, nil
 }
 func (f *fake) Status() []string { return []string{"speed", "0 peers"} }
+func (f *fake) Metrics() []Line {
+	return []Line{{Info, "PEERS"}, {Plain, "evil\x1b[2J"}}
+}
 func (f *fake) Send(id, text string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -91,7 +96,7 @@ func TestSendAndSanitize(t *testing.T) {
 	f := &fake{}
 	a := New(f, true)
 	a.load()
-	press(a, "\t")
+	press(a, "\t\t") // Console -> Metrics -> first contact
 	a.load()
 	press(a, "привет\r")
 	wait(t, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.sent) == 1 })
@@ -160,7 +165,7 @@ func TestRunQuits(t *testing.T) {
 func TestCommandKeepsChatAndShowsFullID(t *testing.T) {
 	a := New(&fake{}, false)
 	a.load()
-	press(a, "\t")
+	press(a, "\t\t") // Console -> Metrics -> first contact
 	a.load()
 	press(a, "/who\r")
 	wait(t, func() bool { return strings.Contains(a.render(100, 30), "current=p1") })
@@ -174,5 +179,88 @@ func TestCommandKeepsChatAndShowsFullID(t *testing.T) {
 	a.load()
 	if frame := a.render(100, 30); !strings.Contains(frame, "Full ID:") || !strings.Contains(frame, "p2") || strings.Contains(frame, "current=p1") {
 		t.Fatalf("%q", frame)
+	}
+}
+
+func TestMetricsView(t *testing.T) {
+	a := New(&fake{}, false)
+	a.load()
+	press(a, "\t") // Console -> Metrics
+	a.load()
+	frame := a.render(80, 20)
+	if !strings.Contains(frame, "Gramium › Metrics") || !strings.Contains(frame, "PEERS") || strings.Contains(frame, "evil\x1b[2J") {
+		t.Fatalf("%q", frame)
+	}
+	press(a, "/who\r") // commands run in the console, with no current contact
+	wait(t, func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return !a.busy && a.current == ""
+	})
+	if !strings.Contains(a.render(80, 20), "current=") || strings.Contains(a.render(80, 20), "current=\x00") {
+		t.Fatal("command output is missing")
+	}
+}
+
+func TestQRLinesAreNotWrapped(t *testing.T) {
+	a := New(&fake{}, true)
+	a.Print(QR, "  "+strings.Repeat("█", 33)+"  ")
+	if frame := a.render(80, 20); !strings.Contains(frame, "\x1b[30;107m  "+strings.Repeat("█", 33)+"  \x1b[0m") {
+		t.Fatalf("%q", frame)
+	}
+	if frame := a.render(30, 20); strings.Contains(frame, "█") || !strings.Contains(frame, "Widen") {
+		t.Fatalf("%q", frame)
+	}
+}
+
+func TestHighlightAddsOnlyColours(t *testing.T) {
+	escapes := regexp.MustCompile("\x1b\\[[0-9;]*m")
+	for _, line := range []string{
+		"NODE", "PEERS: 2 (1 in, 1 out)", "  Uptime:       3s", "    /add <name> <id>   add", "[OK] done",
+		"  + /ip4/1.2.3.4/tcp/1", "  12D3Koo [in, gramium, dht]", "    ↓ 1 B ↑ 2 B", "просто текст on off",
+	} {
+		got := Highlight(line)
+		if escapes.ReplaceAllString(got, "") != line {
+			t.Errorf("text changed: %q -> %q", line, got)
+		}
+		if got == line {
+			t.Errorf("not highlighted: %q", line)
+		}
+	}
+}
+
+func TestNoColourMeansNoColourCodes(t *testing.T) {
+	a := New(&fake{}, false)
+	a.load()
+	press(a, "\t\t")
+	a.load()
+	if frame := a.render(100, 24); regexp.MustCompile("\x1b\\[(3|4|9)[0-9;]*m").MatchString(frame) {
+		t.Fatalf("%q", frame)
+	}
+}
+
+func TestArrowsScrollAndCtrlPRecallsInput(t *testing.T) {
+	a := New(&fake{}, false)
+	for i := range 40 {
+		a.Print(Plain, fmt.Sprintf("line-%02d", i))
+	}
+	press(a, "/who\r")
+	wait(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return !a.busy })
+	bottom := a.render(80, 12)
+	press(a, "\x1b[A\x1b[A\x1b[A")
+	if a.scroll != 3 || len(a.input) != 0 || a.render(80, 12) == bottom {
+		t.Fatal(a.scroll, string(a.input))
+	}
+	press(a, "\x1b[B\x1b[B\x1b[B\x1b[B")
+	if a.scroll != 0 {
+		t.Fatal(a.scroll)
+	}
+	press(a, "\x10")
+	if string(a.input) != "/who" {
+		t.Fatalf("%q", string(a.input))
+	}
+	press(a, "\x0e")
+	if len(a.input) != 0 {
+		t.Fatalf("%q", string(a.input))
 	}
 }

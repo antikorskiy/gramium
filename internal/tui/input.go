@@ -29,6 +29,8 @@ const (
 	keyRedraw
 	keyPasteStart
 	keyPasteEnd
+	keyHistoryBack
+	keyHistoryForward
 )
 
 type key struct {
@@ -48,7 +50,7 @@ var sequences = map[string]keyCode{
 var controls = map[byte]keyCode{
 	'\r': keyEnter, '\n': keyEnter, 0x7f: keyBackspace, 0x08: keyBackspace, '\t': keyTab,
 	0x03: keyQuit, 0x04: keyQuit, 0x15: keyClearLine, 0x17: keyDeleteWord, 0x0c: keyRedraw,
-	0x01: keyHome, 0x05: keyEnd,
+	0x01: keyHome, 0x05: keyEnd, 0x10: keyHistoryBack, 0x0e: keyHistoryForward, // Ctrl+P, Ctrl+N
 }
 
 // parseKeys decodes terminal input. rest holds an incomplete sequence for the next read.

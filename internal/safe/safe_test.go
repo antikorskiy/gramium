@@ -159,3 +159,14 @@ func TestProxyURLErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyWarning(t *testing.T) {
+	for raw, warn := range map[string]bool{
+		"http://u:p@example.com:80": true, "socks5://u:p@10.0.0.1:1080": true,
+		"https://u:p@example.com:443": false, "http://u:p@127.0.0.1:80": false, "socks5://example.com:1": false,
+	} {
+		if (ProxyWarning(raw) != "") != warn {
+			t.Error(raw)
+		}
+	}
+}

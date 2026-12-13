@@ -18,6 +18,11 @@ The codebase contains commented fragments related to the **Tox** protocol, but *
 - **Full-screen terminal UI**: chats, unread counters, colours; no extra programs needed.
 - **Proxy support**: SOCKS5 and HTTP(S) CONNECT for peer connections and `/ip`.
 - **Contacts**: local names that peers cannot change, blocking, rate limits for incoming messages.
+- **Local discovery (LSD)**: UDP multicast `239.255.71.82:47821`; works without internet.
+- **Peer exchange (PeX)**: Gramium nodes share addresses; contacts are never listed.
+- **Every node helps the network**: DHT server and relay service, without settings. Not behind a proxy.
+- **QR code** of your ID at start and in `/me`.
+- **Metrics view**: peers, speed, DHT, discovery, messages.
 - **libp2p** with Kademlia DHT and Noise transport encryption.
 
 ## ⚠️ Privacy limits
@@ -30,7 +35,10 @@ The codebase contains commented fragments related to the **Tox** protocol, but *
 - `anonymity` mode requires `--proxy` and does not listen for direct connections. It is **not** an audited anonymity system. Peer ID stays the same, and relays and peers see traffic timing.
 - DNS multiaddresses learned from other peers may be resolved locally, outside the proxy.
 - Being reachable behind a proxy depends on finding a public relay. Relays are limited and not guaranteed.
-- While Gramium runs, a **plaintext** working copy of the database is in `~/.gramium/.work-*`. It is removed on exit, Ctrl+C or the next start. After a crash or power loss it stays on disk until then.
+- While Gramium runs, the decrypted database is in process memory. The OS may still write it to swap or hibernation files.
+- By default Gramium joins the public libp2p DHT. `/bootstrap public off` separates it, but is not access control.
+
+Protocol, threat model and own bootstrap node: [docs/SECURITY.md](docs/SECURITY.md).
 - `/purge` deletes files but cannot guarantee erasure on SSDs, snapshots or backups.
 
 ---
@@ -38,14 +46,18 @@ The codebase contains commented fragments related to the **Tox** protocol, but *
 ## 🚀 Installation and Build
 
 ### Prerequisites
-- **Go** 1.26.4 or higher (see `go.mod`)
+- **Go** 1.26.5 or higher (see `go.mod`)
+
+Supported: Windows 10+, Linux, macOS, FreeBSD (amd64); CI builds them. Android: build inside Termux.
 
 ### Build and test
 ```bash
 git clone https://github.com/antikorskiy/gramium.git
 cd gramium
 go test ./...
+go test -race ./...                 # needs a C compiler
 go build -o gramium ./frontend      # Windows: gramium.exe
+./build.sh                          # all platforms; Windows: build.bat
 ```
 
 ---
@@ -58,11 +70,12 @@ go build -o gramium ./frontend      # Windows: gramium.exe
 ./gramium --proxy=socks5://127.0.0.1:1080
 ./gramium --anonymity --proxy=socks5://127.0.0.1:9050   # Tor
 ./gramium --data-dir=./alice                            # second local profile
+./gramium --port=4001                                   # fixed port: own bootstrap node
 ```
 
 `-cli` is accepted for compatibility. The GUI is not implemented yet.
 
-Passwords need at least 8 characters. **A forgotten password or seed phrase cannot be recovered.**
+Passwords need at least 12 characters (existing shorter passwords still work). **A forgotten password or seed phrase cannot be recovered.**
 
 ## 🖥 Interface
 
@@ -70,8 +83,9 @@ Passwords need at least 8 characters. **A forgotten password or seed phrase cann
 |-----|--------|
 | `Tab` / `Shift+Tab` | Next / previous chat |
 | `Esc` | Console; cancel a prompt |
-| `PgUp` / `PgDn` | Scroll |
-| `↑` / `↓` | Input history |
+| `↑` / `↓`, mouse wheel | Scroll one line |
+| `PgUp` / `PgDn` | Scroll 10 lines |
+| `Ctrl+P` / `Ctrl+N` | Input history |
 | `Ctrl+L` | Refresh |
 | `Ctrl+C` | Save and quit |
 
@@ -95,7 +109,7 @@ The proxy is stored in the encrypted database and used from the first connection
 | Command | Description |
 |---------|-------------|
 | `/help`, `/exit` | Help; save and quit |
-| `/status`, `/addr`, `/ip` | Node status; direct addresses; public IP (ip-api.com, plain HTTP) |
+| `/status`, `/addr`, `/ip` | Node status; direct addresses; public IP (ipwho.is, HTTPS) |
 | `/me`, `/setmeta <key> <value>` | Profile: `username`, `display_name`, `bio`, `status` |
 | `/header [set <name> <value>\|del <name>\|clear]` | Custom headers, sent to contacts. Up to 20; name ≤32, value ≤128 bytes |
 | `/changepass` | Change password or login (methods 1 and 2) |
@@ -107,12 +121,16 @@ The proxy is stored in the encrypted database and used from the first connection
 | `/send <contact> <text>` | Send or queue a message |
 | `/history <contact> [n]`, `/verify` | History; integrity check |
 | `/bootstrap list\|add\|remove` | Bootstrap nodes |
+| `/bootstrap public on\|off` | Public libp2p network or private one |
+| `/ping <contact>` | Check DHT lookup and connection |
+| `/metrics` | Same data as the Metrics view |
+| `/lan on\|off`, `/pex on\|off` | Multicast discovery; peer exchange (both on by default) |
 | `/decryptdb` | Export an **unencrypted** database, including the private key |
 | `/purge` | Delete all data |
 
 ### Two peers on one network
 Run `/addr` on one side. On the other: `/add alice /ip4/192.168.1.5/tcp/40000/p2p/12D3KooW…`, then `/send alice hi`.
-The port changes on every start.
+The port changes on every start unless you set `--port`.
 
 ## ⬆️ Upgrading from an older build
 
@@ -124,6 +142,8 @@ Older builds could overwrite contact names with names sent by peers. **Check eve
 - `frontend/`: login and commands. It only calls the `core` API and renders `core.Event`.
 - `internal/tui/`: the full-screen interface (standard library only).
 - `core/`: `auth.go` (encryption), `store.go` (SQLite), `node.go` (libp2p), `protocol.go` (messages), `transport.go` (proxy).
+- `internal/discovery/`: multicast discovery and peer-exchange format.
+- `internal/qr/`: QR encoder.
 - `internal/safe/`: atomic writes, lock, proxy dialer, sanitizing, rate limit, padding.
 
 Encryption: Argon2id (time=2, 64 MB, 4 threads), AES-256-GCM, random nonce per save, atomic file replace.

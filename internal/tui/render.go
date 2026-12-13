@@ -23,9 +23,10 @@ const (
 	barBG   = "\x1b[44;97m"
 )
 
-var styleColor = map[Style]string{Info: cyan, Good: green, Warn: yellow, Bad: red, Dim: dim}
+var styleColor = map[Style]string{Info: cyan, Good: green, Warn: yellow, Bad: red, Dim: dim, QR: "\x1b[30;107m"}
 
-var nameColors = []string{cyan, magenta, yellow, green, blue}
+var nameColors = []string{cyan, magenta, yellow, green, blue,
+	brightCyan, brightMagenta, brightYellow, brightGreen, brightBlue}
 
 func nameColor(id string) string {
 	h := fnv.New32a()
@@ -52,7 +53,26 @@ func (a *App) bar(text string) string {
 // sanitize is the last line of defence against terminal escapes in any text.
 func sanitize(s string) string { return safe.Text(s, 1<<16) }
 
-type cell struct{ style, text string }
+type cell struct {
+	style, text string
+	raw         bool // text already carries its colours
+}
+
+// rows wraps one console line. A wrapped QR code cannot be scanned, so it is replaced.
+func rows(l logLine, w int) []cell {
+	text := sanitize(l.text)
+	if l.style == QR {
+		if width(text) > w {
+			return []cell{{style: yellow, text: "Widen the window to see the QR code"}}
+		}
+		return []cell{{style: styleColor[QR], text: text}}
+	}
+	var out []cell
+	for _, part := range wrap(text, w) {
+		out = append(out, cell{style: styleColor[l.style], text: part})
+	}
+	return out
+}
 
 // pinned shows the full ID of an unknown sender above the conversation.
 func (a *App) pinned(w int) []cell {
@@ -60,11 +80,11 @@ func (a *App) pinned(w int) []cell {
 		if c.ID != a.current || !c.Unknown || c.ID == "" {
 			continue
 		}
-		lines := []cell{{yellow, "Unknown sender. Full ID:"}}
+		lines := []cell{{style: brightYellow, text: "Unknown sender. Full ID:"}}
 		for _, part := range wrap(sanitize(c.ID), w) {
-			lines = append(lines, cell{yellow + bold, part})
+			lines = append(lines, cell{style: brightYellow + bold, text: part})
 		}
-		return append(lines, cell{dim, "Save: /add <name>"})
+		return append(lines, cell{style: gray, text: "Save: /add <name>"})
 	}
 	return nil
 }
@@ -76,11 +96,25 @@ func (a *App) body(w, h int) []cell {
 	}
 	h -= len(top)
 	var lines []cell
+	if a.current == metricsView {
+		for _, l := range a.metrics {
+			for _, part := range wrap(sanitize(l.Text), w) {
+				lines = append(lines, cell{style: styleColor[l.Style], text: part})
+			}
+		}
+		if len(lines) == 0 {
+			lines = []cell{{style: gray, text: "Loading…"}}
+		}
+		a.scroll = min(a.scroll, max(len(lines)-h, 0))
+		lines = lines[a.scroll:min(a.scroll+h, len(lines))]
+		for len(lines) < h {
+			lines = append(lines, cell{})
+		}
+		return lines
+	}
 	if a.current == "" {
 		for _, l := range a.log {
-			for _, part := range wrap(sanitize(l.text), w) {
-				lines = append(lines, cell{styleColor[l.style], part})
-			}
+			lines = append(lines, rows(l, w)...)
 		}
 	} else {
 		name := a.name(a.current)
@@ -94,9 +128,7 @@ func (a *App) body(w, h int) []cell {
 		}
 		flush := func(before time.Time) {
 			for len(notes) > 0 && (before.IsZero() || notes[0].at.Before(before)) {
-				for _, part := range wrap(sanitize(notes[0].text), w) {
-					lines = append(lines, cell{styleColor[notes[0].style], part})
-				}
+				lines = append(lines, rows(notes[0], w)...)
 				notes = notes[1:]
 			}
 		}
@@ -104,23 +136,19 @@ func (a *App) body(w, h int) []cell {
 			flush(m.Time)
 			if d := m.Time.Format("02 Jan 2006"); d != day {
 				day = d
-				lines = append(lines, cell{dim, "── " + d + " ──"})
+				lines = append(lines, cell{style: brightBlue, text: "── " + d + " ──"})
 			}
 			who, style := name, nameColor(a.current)
 			if m.Outgoing {
-				who, style = "you", green
+				who, style = "you", brightGreen
 			}
-			head := m.Time.Format("15:04") + " " + sanitize(who)
-			if m.Mark != "" {
-				head += " (" + m.Mark + ")"
-			}
-			lines = append(lines, cell{style + bold, head})
+			lines = append(lines, a.head(m.Time.Format("15:04"), sanitize(who), style, m.Mark))
 			for _, part := range wrap(sanitize(m.Text), w-2) {
-				lines = append(lines, cell{"", "  " + part})
+				lines = append(lines, cell{text: "  " + part})
 			}
 		}
 		if len(a.messages) == 0 && len(notes) == 0 {
-			lines = append(lines, cell{dim, "No messages yet. Type and press Enter."})
+			lines = append(lines, cell{style: gray, text: "No messages yet. Type and press Enter."})
 		}
 		flush(time.Time{})
 	}
@@ -134,6 +162,9 @@ func (a *App) body(w, h int) []cell {
 }
 
 func (a *App) name(id string) string {
+	if id == metricsView {
+		return "Metrics"
+	}
 	for _, c := range a.contacts {
 		if c.ID == id {
 			return c.Name
@@ -147,7 +178,7 @@ func (a *App) sidebar(w, h int) []string {
 	for _, n := range a.unread {
 		total += n
 	}
-	entries := []Contact{{Name: "Console"}}
+	entries := []Contact{{Name: "Console"}, {ID: metricsView, Name: "Metrics"}}
 	entries = append(entries, a.contacts...)
 	selected := 0
 	for i, c := range entries {
@@ -162,7 +193,9 @@ func (a *App) sidebar(w, h int) []string {
 		mark, style := "● ", nameColor(c.ID)
 		switch {
 		case c.ID == "":
-			mark, style = "▸ ", bold
+			mark, style = "▸ ", bold+brightCyan
+		case c.ID == metricsView:
+			mark, style = "◆ ", bold+brightMagenta
 		case c.Blocked:
 			mark, style = "✕ ", red
 		case c.Unknown:
@@ -211,9 +244,7 @@ func (a *App) render(w, h int) string {
 	if a.current != "" {
 		title += " › " + sanitize(a.name(a.current))
 	}
-	status := sanitize(strings.Join(a.status, " · ")) + " "
-	gap := max(w-width(title)-width(status), 1)
-	b.WriteString(a.bar(fit(title+strings.Repeat(" ", gap)+status, w)))
+	b.WriteString(a.statusBar(title, a.status, w))
 
 	var left []string
 	if side > 0 {
@@ -224,19 +255,21 @@ func (a *App) render(w, h int) string {
 		if side > 0 {
 			b.WriteString(left[i])
 			// An absolute column keeps the separator straight even if a width guess is wrong.
-			fmt.Fprintf(&b, "\x1b[%dG%s ", side+2, a.paint(dim, "│"))
+			fmt.Fprintf(&b, "\x1b[%dG%s ", side+2, a.paint(blue, "│"))
 		}
-		b.WriteString(a.paint(line.style, line.text))
+		b.WriteString(a.line(line))
 		b.WriteString("\x1b[K")
 	}
 
-	hint := " Tab: chats · Esc: console · PgUp/PgDn: scroll · /help · Ctrl+C: quit"
-	if a.scroll > 0 {
+	hint := " Tab: chats · Esc: console · ↑↓/PgUp/PgDn: scroll · /help · Ctrl+C: quit"
+	if a.current == metricsView {
+		hint = " ↑↓/PgUp/PgDn: scroll · updates every 2 s · Tab: chats"
+	} else if a.scroll > 0 {
 		hint = fmt.Sprintf(" ↑ %d lines below · PgDn", a.scroll)
 	} else if a.busy {
 		hint = " working…"
 	}
-	fmt.Fprintf(&b, "\x1b[%d;1H%s\x1b[K", h-1, a.paint(dim, fit(hint, w-1)))
+	fmt.Fprintf(&b, "\x1b[%d;1H%s\x1b[K", h-1, a.hints(fit(hint, w-1)))
 
 	label, shown := "> ", a.input
 	if len(a.prompts) > 0 {
@@ -253,7 +286,7 @@ func (a *App) render(w, h int) string {
 	}
 	visible := strings.TrimRight(fit(sanitizeInput(shown[start:]), room), " ")
 	col := width(label) + width(string(shown[start:a.cursor])) + 1
-	fmt.Fprintf(&b, "\x1b[%d;1H%s%s\x1b[K\x1b[%d;%dH\x1b[?25h", h, a.paint(cyan+bold, label), visible, h, col)
+	fmt.Fprintf(&b, "\x1b[%d;1H%s%s\x1b[K\x1b[%d;%dH\x1b[?25h", h, a.paint(a.promptColor(), label), visible, h, col)
 	return b.String()
 }
 
@@ -267,4 +300,12 @@ func sanitizeInput(rs []rune) string {
 		out[i] = r
 	}
 	return string(out)
+}
+
+// promptColor warns when the input line is a question, not a chat.
+func (a *App) promptColor() string {
+	if len(a.prompts) > 0 {
+		return brightYellow + bold
+	}
+	return brightCyan + bold
 }

@@ -13,16 +13,13 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
-	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/libp2p/go-libp2p/core/protocol"
-	ma "github.com/multiformats/go-multiaddr"
 
 	"gramium/internal/pq"
 	"gramium/internal/safe"
@@ -344,20 +341,7 @@ func (n *Node) deliver(c Contact, env envelope) (MessageState, error) {
 			return StatePending, ctx.Err()
 		}
 	}
-	if c.Addr != "" && !(n.Proxy() != "" && strings.HasPrefix(c.Addr, "/dns")) {
-		if addr, err := ma.NewMultiaddr(c.Addr); err == nil {
-			if info, err := peer.AddrInfoFromP2pAddr(addr); err == nil && info.ID == pid {
-				h.Peerstore().AddAddrs(pid, info.Addrs, peerstore.TempAddrTTL)
-			}
-		}
-	}
-	if h.Network().Connectedness(pid) != network.Connected {
-		lookup, stop := context.WithTimeout(ctx, 20*time.Second)
-		if info, err := kad.FindPeer(lookup, pid); err == nil {
-			h.Peerstore().AddAddrs(pid, info.Addrs, peerstore.TempAddrTTL)
-		}
-		stop()
-	}
+	n.resolve(ctx, h, kad, c, pid) // on failure NewStream may still know an address
 	// Relayed connections are "limited" and must be allowed explicitly.
 	stream, err := h.NewStream(network.WithAllowLimitedConn(ctx, "gramium"), pid, protocolID)
 	if err != nil {

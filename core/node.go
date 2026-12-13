@@ -1,4 +1,4 @@
-﻿// IMPORTANT NOTE: TOX SUPPPORT IS DISABLED, BUT DO NOT REMOVE THE COMMENTED CODE FRAGMENTS!!!
+// IMPORTANT NOTE: TOX SUPPPORT IS DISABLED, BUT DO NOT REMOVE THE COMMENTED CODE FRAGMENTS!!!
 package core
 
 import (
@@ -20,7 +20,11 @@ import (
 	"github.com/libp2p/go-libp2p-kad-dht"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/metrics"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/peerstore"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/net/connmgr"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
@@ -46,6 +50,8 @@ type StatusInfo struct {
 	ContactsCount   int
 	DHTStarted      bool
 	ConnectedPeers  int
+	PublicDHT       bool
+	RoutingTable    int // peers the DHT can actually use for lookups
 }
 
 type PeerMeta struct {
@@ -82,6 +88,7 @@ type Config struct {
 	Mode     string
 	DBPath   string
 	ProxyURL string
+	Port     int // fixed listening port; 0 picks a random one
 	OnEvent  func(Event)
 	Auth     *AuthManager // optional; reuse one that already holds the lock
 }
@@ -101,7 +108,13 @@ type Node struct {
 	host     host.Host
 	dht      *dht.IpfsDHT
 	proxyURL string
+	private  bool       // no public bootstrap nodes, separate DHT
 	switchMu sync.Mutex // one network restart at a time
+
+	states    sync.Map // host.Host -> *netState
+	stats     discoveryStats
+	bandwidth *metrics.BandwidthCounter
+	started   time.Time
 
 	metaMu sync.RWMutex
 	myMeta PeerMeta
@@ -149,8 +162,14 @@ func NewNode(cfg *Config, password string) (_ *Node, err error) {
 		myMeta:          *meta,
 		bootstrapStatus: make(map[string]bool),
 		streams:         make(map[peer.ID]int),
-		peerLimit:       safe.RateLimiter{Max: MaxMessagesPerPeer, Window: 10 * time.Second},
-		totalLimit:      safe.RateLimiter{Max: maxMessagesTotal, Window: 10 * time.Second},
+		bandwidth:       metrics.NewBandwidthCounter(),
+		started:         time.Now(),
+		stats: discoveryStats{
+			lanPeers: make(map[peer.ID]time.Time),
+			pexLimit: safe.RateLimiter{Max: 2, Window: time.Minute},
+		},
+		peerLimit:  safe.RateLimiter{Max: MaxMessagesPerPeer, Window: 10 * time.Second},
+		totalLimit: safe.RateLimiter{Max: maxMessagesTotal, Window: 10 * time.Second},
 	}
 	defer func() {
 		if err != nil {
@@ -169,6 +188,12 @@ func NewNode(cfg *Config, password string) (_ *Node, err error) {
 	if err = checkMode(cfg.Mode, n.proxyURL); err != nil {
 		return nil, err
 	}
+	var public string
+	err = db.QueryRow("SELECT value FROM settings WHERE key = 'public_bootstrap'").Scan(&public)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	n.private = public == "off"
 	dial, err := proxyDial(n.proxyURL)
 	if err != nil {
 		return nil, err
@@ -179,7 +204,7 @@ func NewNode(cfg *Config, password string) (_ *Node, err error) {
 	if err = n.loadOrGenerateKeys(); err != nil {
 		return nil, err
 	}
-	h, kad, err := n.startNetwork(cfg.Mode, dial)
+	h, kad, err := n.startNetwork(cfg.Mode, dial, n.private)
 	if err != nil {
 		return nil, err
 	}
@@ -246,8 +271,7 @@ func (n *Node) Stop() error {
 		//TOX DISABLED!!!
 
 		h, kad, _ := n.network()
-		kad.Close()
-		h.Close()
+		n.closeNetwork(h, kad)
 		n.wg.Wait()
 		n.stopErr = n.AuthManager.CloseDatabase()
 	})
@@ -312,7 +336,7 @@ func (n *Node) loadOrGenerateKeys() error {
 }
 
 // startNetwork builds a host and DHT. With a proxy it never listens or dials directly.
-func (n *Node) startNetwork(mode string, dial safe.DialFunc) (host.Host, *dht.IpfsDHT, error) {
+func (n *Node) startNetwork(mode string, dial safe.DialFunc, private bool) (host.Host, *dht.IpfsDHT, error) {
 	cm, err := connmgr.NewConnManager(MaxConnections/2, MaxConnections, connmgr.WithGracePeriod(time.Minute))
 	if err != nil {
 		return nil, nil, err
@@ -321,6 +345,7 @@ func (n *Node) startNetwork(mode string, dial safe.DialFunc) (host.Host, *dht.Ip
 		libp2p.Identity(n.PrivKey),
 		libp2p.Security(noise.ID, noise.New),
 		libp2p.ConnectionManager(cm),
+		libp2p.BandwidthReporter(n.bandwidth),
 	}
 	var h host.Host
 	ready := make(chan struct{})
@@ -332,33 +357,24 @@ func (n *Node) startNetwork(mode string, dial safe.DialFunc) (host.Host, *dht.Ip
 			libp2p.EnableRelay(), // NoListenAddrs turns relaying off; turn it back on
 		)
 		// Behind a proxy the only way to be reached is through a relay.
-		opts = append(opts,
-			libp2p.ForceReachabilityPrivate(),
-			libp2p.EnableAutoRelayWithPeerSource(func(ctx context.Context, num int) <-chan peer.AddrInfo {
-				out := make(chan peer.AddrInfo, num)
-				defer close(out)
-				select {
-				case <-ready:
-				case <-ctx.Done():
-					return out
-				}
-				for _, p := range h.Network().Peers() {
-					if len(out) == num {
-						break
-					}
-					out <- h.Peerstore().PeerInfo(p)
-				}
-				return out
-			}),
-		)
-		dhtOpts = append(dhtOpts, dht.Mode(dht.ModeClient))
+		opts = append(opts, libp2p.ForceReachabilityPrivate(), autoRelay(&h, ready))
 	} else {
 		opts = append(opts,
 			libp2p.Transport(tcp.NewTCPTransport),
-			libp2p.ListenAddrStrings("/ip4/0.0.0.0/tcp/0", "/ip6/::/tcp/0"),
+			libp2p.ListenAddrStrings(fmt.Sprintf("/ip4/0.0.0.0/tcp/%d", n.Cfg.Port), fmt.Sprintf("/ip6/::/tcp/%d", n.Cfg.Port)),
 			libp2p.NATPortMap(),
+			// Hole punching starts over a relayed connection, so it needs AutoRelay.
 			libp2p.EnableHolePunching(),
+			autoRelay(&h, ready),
 		)
+		// Every node helps the network. libp2p starts the relay once the node is confirmed
+		// publicly reachable; the NAT service lets peers find out whether they are.
+		opts = append(opts, libp2p.EnableRelayService(), libp2p.EnableNATService())
+	}
+	dhtOpts = append(dhtOpts, dht.Mode(dhtMode(dial != nil)))
+	if private {
+		// A separate protocol name keeps this DHT apart from the public one. It is not access control.
+		dhtOpts = append(dhtOpts, dht.ProtocolPrefix(protocol.ID("/gramium")))
 	}
 
 	h, err = libp2p.New(opts...)
@@ -378,17 +394,39 @@ func (n *Node) startNetwork(mode string, dial safe.DialFunc) (host.Host, *dht.Ip
 		h.Close()
 		return nil, nil, err
 	}
+	n.startDiscovery(h, dial != nil, private)
 	if n.begin() {
 		go func() {
 			defer n.wg.Done()
-			n.connectBootstrap(h, dial != nil)
+			n.connectBootstrap(h, dial != nil, private)
 		}()
 	}
 	return h, kad, nil
 }
 
-// connectBootstrap dials in parallel. If no configured node answers, it tries libp2p's defaults.
-func (n *Node) connectBootstrap(h host.Host, proxied bool) {
+// autoRelay reserves relay slots on connected peers when the node is not directly reachable.
+func autoRelay(h *host.Host, ready <-chan struct{}) libp2p.Option {
+	return libp2p.EnableAutoRelayWithPeerSource(func(ctx context.Context, num int) <-chan peer.AddrInfo {
+		out := make(chan peer.AddrInfo, num)
+		defer close(out)
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			return out
+		}
+		for _, p := range (*h).Network().Peers() {
+			if len(out) == num {
+				break
+			}
+			out <- (*h).Peerstore().PeerInfo(p)
+		}
+		return out
+	})
+}
+
+// connectBootstrap dials in parallel. If no configured node answers, it tries libp2p's defaults,
+// unless public nodes are turned off.
+func (n *Node) connectBootstrap(h host.Host, proxied, private bool) {
 	configured, err := n.ListBootstrapPeers()
 	if err != nil {
 		n.emit(Event{Kind: EventWarning, Text: "failed to read bootstrap peers: " + err.Error()})
@@ -398,10 +436,25 @@ func (n *Node) connectBootstrap(h host.Host, proxied bool) {
 	n.bootstrapMutex.Unlock()
 
 	var defaults []string
+	publicIDs := make(map[peer.ID]bool)
 	for _, a := range dht.DefaultBootstrapPeers {
 		defaults = append(defaults, a.String())
+		if info, err := peer.AddrInfoFromP2pAddr(a); err == nil {
+			publicIDs[info.ID] = true
+		}
 	}
-	for _, list := range [][]string{configured, defaults} {
+	lists := [][]string{configured, defaults}
+	if private {
+		// Older databases contain the public nodes in the user's own list; skip those too.
+		var own []string
+		for _, addr := range configured {
+			if info, err := peer.AddrInfoFromString(addr); err == nil && !publicIDs[info.ID] {
+				own = append(own, addr)
+			}
+		}
+		lists = [][]string{own}
+	}
+	for _, list := range lists {
 		var wg sync.WaitGroup
 		var mu sync.Mutex
 		connected := 0
@@ -460,8 +513,8 @@ func RedactProxy(raw string) string {
 	return u.Redacted()
 }
 
-// restart replaces the network. The caller holds switchMu. On failure the old one keeps running.
-func (n *Node) restart(mode, proxyURL string) error {
+// restart replaces the network. The caller holds switchMu. On failure the old settings stay.
+func (n *Node) restart(mode, proxyURL string, private bool) error {
 	if err := checkMode(mode, proxyURL); err != nil {
 		return err
 	}
@@ -469,16 +522,34 @@ func (n *Node) restart(mode, proxyURL string) error {
 	if err != nil {
 		return err
 	}
-	h, kad, err := n.startNetwork(mode, dial)
+	oldHost, oldDHT, oldMode := n.network()
+	oldProxy, oldPrivate := n.Proxy(), !n.PublicBootstrap()
+	// A fixed port must be freed before it can be used again.
+	closedFirst := n.Cfg.Port != 0
+	if closedFirst {
+		n.closeNetwork(oldHost, oldDHT)
+	}
+	h, kad, err := n.startNetwork(mode, dial, private)
 	if err != nil {
+		if closedFirst {
+			oldDial, dialErr := proxyDial(oldProxy)
+			if dialErr == nil {
+				if h, kad, restoreErr := n.startNetwork(oldMode, oldDial, oldPrivate); restoreErr == nil {
+					n.netMu.Lock()
+					n.host, n.dht = h, kad
+					n.netMu.Unlock()
+				}
+			}
+		}
 		return err
 	}
 	n.netMu.Lock()
-	oldHost, oldDHT := n.host, n.dht
-	n.host, n.dht, n.Cfg.Mode, n.proxyURL = h, kad, mode, proxyURL
+	n.host, n.dht, n.Cfg.Mode, n.proxyURL, n.private = h, kad, mode, proxyURL, private
 	n.netMu.Unlock()
-	oldDHT.Close()
-	return oldHost.Close()
+	if closedFirst {
+		return nil
+	}
+	return n.closeNetwork(oldHost, oldDHT)
 }
 
 // SwitchMode restarts networking in another mode.
@@ -488,20 +559,97 @@ func (n *Node) SwitchMode(mode string) error {
 	if mode == n.Mode() {
 		return nil
 	}
-	return n.restart(mode, n.Proxy())
+	return n.restart(mode, n.Proxy(), !n.PublicBootstrap())
 }
 
 // SetProxy applies a proxy at once and saves it in the encrypted database. Empty removes it.
 func (n *Node) SetProxy(raw string) error {
 	n.switchMu.Lock()
 	defer n.switchMu.Unlock()
-	if err := n.restart(n.Mode(), raw); err != nil {
+	if err := n.restart(n.Mode(), raw, !n.PublicBootstrap()); err != nil {
 		return err
 	}
-	if _, err := n.DB.Exec("INSERT OR REPLACE INTO settings (key, value) VALUES ('proxy', ?)", raw); err != nil {
+	return n.setSetting("proxy", raw)
+}
+
+// PublicBootstrap reports whether the public libp2p nodes and DHT are used.
+func (n *Node) PublicBootstrap() bool {
+	n.netMu.RLock()
+	defer n.netMu.RUnlock()
+	return !n.private
+}
+
+// SetPublicBootstrap turns the public network on or off, restarting at once.
+func (n *Node) SetPublicBootstrap(on bool) error {
+	n.switchMu.Lock()
+	defer n.switchMu.Unlock()
+	if err := n.restart(n.Mode(), n.Proxy(), !on); err != nil {
+		return err
+	}
+	value := "off"
+	if on {
+		value = "on"
+	}
+	return n.setSetting("public_bootstrap", value)
+}
+
+func (n *Node) setSetting(key, value string) error {
+	if _, err := n.DB.Exec("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", key, value); err != nil {
 		return err
 	}
 	return n.save()
+}
+
+// resolve gives the peerstore the addresses we know or can find for a contact.
+func (n *Node) resolve(ctx context.Context, h host.Host, kad *dht.IpfsDHT, c Contact, pid peer.ID) error {
+	if c.Addr != "" && !(n.Proxy() != "" && strings.HasPrefix(c.Addr, "/dns")) {
+		if info, err := peer.AddrInfoFromString(c.Addr); err == nil && info.ID == pid {
+			h.Peerstore().AddAddrs(pid, info.Addrs, peerstore.TempAddrTTL)
+		}
+	}
+	if h.Network().Connectedness(pid) == network.Connected {
+		return nil
+	}
+	lookup, stop := context.WithTimeout(ctx, 20*time.Second)
+	defer stop()
+	info, err := kad.FindPeer(lookup, pid)
+	if err == nil {
+		h.Peerstore().AddAddrs(pid, info.Addrs, peerstore.TempAddrTTL)
+	}
+	return err
+}
+
+// Ping checks the two steps of reaching a contact: DHT lookup and connection.
+func (n *Node) Ping(identifier string) ([]string, error) {
+	c, err := n.FindContact(identifier)
+	if err != nil {
+		return nil, err
+	}
+	pid, err := peer.Decode(c.PeerID)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, DeliveryTimeout)
+	defer cancel()
+	h, kad, _ := n.network()
+
+	var report []string
+	start := time.Now()
+	if h.Network().Connectedness(pid) == network.Connected {
+		report = append(report, "lookup: skipped, already connected")
+	} else if err := n.resolve(ctx, h, kad, c, pid); err != nil {
+		report = append(report, fmt.Sprintf("lookup: failed after %s: %v", time.Since(start).Round(time.Millisecond), err))
+	} else {
+		report = append(report, fmt.Sprintf("lookup: found in %s", time.Since(start).Round(time.Millisecond)))
+	}
+	start = time.Now()
+	if err := h.Connect(network.WithAllowLimitedConn(ctx, "gramium"), peer.AddrInfo{ID: pid}); err != nil {
+		return append(report, "connect: failed: "+err.Error()), nil
+	}
+	for _, conn := range h.Network().ConnsToPeer(pid) {
+		report = append(report, fmt.Sprintf("connect: ok in %s via %s", time.Since(start).Round(time.Millisecond), conn.RemoteMultiaddr()))
+	}
+	return report, nil
 }
 
 func (n *Node) GetStatus() *StatusInfo {
@@ -511,6 +659,10 @@ func (n *Node) GetStatus() *StatusInfo {
 		Mode:           mode,
 		DHTStarted:     kad != nil,
 		ConnectedPeers: len(h.Network().Peers()),
+		PublicDHT:      n.PublicBootstrap(),
+	}
+	if kad != nil {
+		info.RoutingTable = kad.RoutingTable().Size()
 	}
 	n.bootstrapMutex.Lock()
 	for addr, ok := range n.bootstrapStatus {

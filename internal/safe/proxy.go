@@ -178,3 +178,15 @@ func httpConnect(c net.Conn, user *url.Userinfo, addr string) (net.Conn, error) 
 	}
 	return &bufConn{Conn: c, r: r}, nil
 }
+
+// ProxyWarning reports a proxy setting that exposes its password on the network.
+func ProxyWarning(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil || u.Scheme == "https" || u.Hostname() == "localhost" {
+		return ""
+	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsLoopback() {
+		return ""
+	}
+	return "the proxy login and password cross the network unencrypted; use https:// or a local proxy"
+}

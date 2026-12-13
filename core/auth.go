@@ -2,6 +2,7 @@
 package core
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -26,7 +27,7 @@ const (
 	MethodLoginPassword = 2
 	MethodSeed          = 3
 
-	MinPasswordLength = 8
+	MinPasswordLength = 12 // for new passwords; existing ones still open
 
 	authMetaSuffix = ".meta"
 	lockSuffix     = ".lock"
@@ -55,17 +56,16 @@ func DefaultAuthConfig() AuthConfig {
 }
 
 // AuthManager owns the encrypted database file: salt(16) | nonce(12) | AES-256-GCM ciphertext.
-// While open, a plaintext working copy lives in a private directory next to it.
+// While open, the database lives only in process memory (it may still be swapped by the OS).
 type AuthManager struct {
 	config AuthConfig
 	dbPath string
 
-	mu      sync.Mutex
-	unlock  func()
-	workDir string
-	db      *sql.DB
-	key     []byte
-	salt    []byte
+	mu     sync.Mutex
+	unlock func()
+	db     *sql.DB
+	key    []byte
+	salt   []byte
 
 	//TOX DISABLED!!!
 	//
@@ -102,7 +102,7 @@ func (am *AuthManager) lockLocked() error {
 		return err
 	}
 	am.unlock = unlock
-	// Plaintext copies left by a crashed run. Safe to delete while we hold the lock.
+	// Plaintext copies left by older builds. Safe to delete while we hold the lock.
 	stale, _ := filepath.Glob(filepath.Join(filepath.Dir(am.dbPath), workDirPrefix+"*"))
 	for _, dir := range stale {
 		os.RemoveAll(dir)
@@ -188,18 +188,94 @@ func (am *AuthManager) readEncrypted(password string) (plaintext, key, salt []by
 	return plaintext, key, salt, nil
 }
 
-// openPlain opens a single-connection SQLite handle. One connection serialises all access.
-func openPlain(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", path)
+// serializer is implemented by modernc.org/sqlite connections.
+type serializer interface {
+	Serialize() ([]byte, error)
+	Deserialize([]byte) error
+}
+
+// openMemory opens an in-memory database, optionally loaded from image.
+// It has exactly one connection, which must live as long as the handle.
+//
+// A deserialized image is copied into SQLite's "memdb" VFS, so that the working
+// database can always grow, whatever flags the driver passes to sqlite3_deserialize.
+func openMemory(image []byte) (*sql.DB, error) {
+	name := make([]byte, 16)
+	if _, err := rand.Read(name); err != nil {
+		return nil, err
+	}
+	uri := fmt.Sprintf("file:/gramium-%x?vfs=memdb", name)
+	db, err := sql.Open("sqlite", uri)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec("PRAGMA secure_delete = ON"); err != nil {
+	db.SetMaxIdleConns(1)
+	err = db.Ping() // the database exists while this connection is open
+	if err == nil && image != nil {
+		err = load(image, uri)
+	}
+	if err == nil {
+		_, err = db.Exec("PRAGMA secure_delete = ON")
+	}
+	if err != nil {
 		db.Close()
 		return nil, err
 	}
 	return db, nil
+}
+
+// load copies a serialized database into the empty database at uri.
+func load(image []byte, uri string) error {
+	src, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	src.SetMaxOpenConns(1)
+	if err := withSerializer(src, func(_ *sql.Conn, s serializer) error { return s.Deserialize(image) }); err != nil {
+		return err
+	}
+	_, err = src.Exec("VACUUM INTO ?", uri)
+	return err
+}
+
+func withSerializer(db *sql.DB, fn func(*sql.Conn, serializer) error) error {
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	var s serializer
+	if err := conn.Raw(func(driverConn any) error {
+		var ok bool
+		if s, ok = driverConn.(serializer); !ok {
+			return errors.New("SQLite driver cannot serialize")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return fn(conn, s)
+}
+
+// image returns the database as bytes. It refuses a database without an account,
+// so that a lost in-memory connection can never overwrite the file with nothing.
+func image(db *sql.DB) ([]byte, error) {
+	var out []byte
+	err := withSerializer(db, func(conn *sql.Conn, s serializer) error {
+		var accounts int
+		if err := conn.QueryRowContext(context.Background(), "SELECT COUNT(*) FROM auth").Scan(&accounts); err != nil {
+			return err
+		}
+		if accounts != 1 {
+			return errors.New("refusing to save a database without an account")
+		}
+		var err error
+		out, err = s.Serialize()
+		return err
+	})
+	return out, err
 }
 
 // CreateDatabase writes a new encrypted database. It never overwrites an existing one.
@@ -219,18 +295,12 @@ func (am *AuthManager) CreateDatabase(password string, meta *PeerMeta, method in
 		return errors.New("database already exists")
 	}
 
-	dir, err := os.MkdirTemp(filepath.Dir(am.dbPath), workDirPrefix+"*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, "db")
-
-	db, err := openPlain(path)
+	db, err := openMemory(nil)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+
 	//TOX DISABLED!!!
 	//
 	//THOSE COLONS DELETED:
@@ -250,11 +320,7 @@ func (am *AuthManager) CreateDatabase(password string, meta *PeerMeta, method in
 		meta.ClientName, meta.ClientVersion, meta.ClientOS, meta.Status, string(featuresJSON), time.Now().Unix()); err != nil {
 		return fmt.Errorf("failed to save metadata: %w", err)
 	}
-	if err := db.Close(); err != nil {
-		return err
-	}
-
-	plain, err := os.ReadFile(path)
+	plain, err := image(db)
 	if err != nil {
 		return err
 	}
@@ -285,28 +351,16 @@ func (am *AuthManager) OpenDatabase(password string) (*sql.DB, *PeerMeta, error)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to decrypt database: %w", err)
 	}
-	dir, err := os.MkdirTemp(filepath.Dir(am.dbPath), workDirPrefix+"*")
+	db, err := openMemory(plain)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("failed to open database: %w", err)
 	}
-	var db *sql.DB
 	ok := false
 	defer func() {
 		if !ok {
-			if db != nil {
-				db.Close()
-			}
-			os.RemoveAll(dir)
+			db.Close()
 		}
 	}()
-
-	path := filepath.Join(dir, "db")
-	if err := os.WriteFile(path, plain, 0600); err != nil {
-		return nil, nil, err
-	}
-	if db, err = openPlain(path); err != nil {
-		return nil, nil, fmt.Errorf("failed to open database: %w", err)
-	}
 
 	var version int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
@@ -351,7 +405,7 @@ func (am *AuthManager) OpenDatabase(password string) (*sql.DB, *PeerMeta, error)
 	//
 	//TOX DISABLED!!!
 
-	am.db, am.workDir, am.key, am.salt = db, dir, key, salt
+	am.db, am.key, am.salt = db, key, salt
 	ok = true
 	return db, meta, nil
 }
@@ -367,20 +421,14 @@ func (am *AuthManager) saveLocked() error {
 	if am.db == nil {
 		return nil
 	}
-	snap := filepath.Join(am.workDir, "snapshot")
-	os.Remove(snap)
-	defer os.Remove(snap)
-	if _, err := am.db.Exec("VACUUM INTO ?", snap); err != nil {
-		return fmt.Errorf("failed to snapshot database: %w", err)
-	}
-	plain, err := os.ReadFile(snap)
+	plain, err := image(am.db)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to snapshot database: %w", err)
 	}
 	return writeEncrypted(am.dbPath, plain, am.key, am.salt)
 }
 
-// CloseDatabase saves, removes the plaintext copy and releases the lock. It is safe to call twice.
+// CloseDatabase saves, discards the in-memory database and releases the lock. It is safe to call twice.
 func (am *AuthManager) CloseDatabase() error {
 	am.mu.Lock()
 	defer am.mu.Unlock()
@@ -396,10 +444,6 @@ func (am *AuthManager) releaseLocked() {
 	if am.db != nil {
 		am.db.Close()
 		am.db = nil
-	}
-	if am.workDir != "" {
-		os.RemoveAll(am.workDir)
-		am.workDir = ""
 	}
 	for i := range am.key {
 		am.key[i] = 0

@@ -25,6 +25,7 @@ import (
 	"golang.org/x/term"
 
 	"gramium/core"
+	"gramium/internal/qr"
 	"gramium/internal/safe"
 	"gramium/internal/tui"
 )
@@ -35,7 +36,8 @@ const helpText = `
     /exit                        save and quit
     /status                      node status
     /addr                        your direct addresses (share with a peer on the same network)
-    /ip                          public IP and location (asks ip-api.com over plain HTTP)
+    /ip                          public IP and location (asks ipwho.is over HTTPS)
+    /ping <name|id>              check DHT lookup and connection to a contact
 
   PROFILE
     /me                          your ID and profile
@@ -61,6 +63,12 @@ const helpText = `
 
   BOOTSTRAP
     /bootstrap list|add|remove [multiaddr]
+    /bootstrap public on|off     use public libp2p nodes (off: private network)
+
+  NETWORK
+    /metrics                     peers, speed, DHT, discovery (in the full screen: Metrics)
+    /lan [on|off]                find peers on the local network by multicast (LSD)
+    /pex [on|off]                exchange peer addresses with connected Gramium nodes
 
   DANGEROUS
     /decryptdb                   write an UNENCRYPTED copy of the database
@@ -107,13 +115,20 @@ func (c *cli) println(args ...any) {
 	c.con.Print(styleOf(text), text)
 }
 
-var ansi = map[tui.Style]string{tui.Info: "36", tui.Good: "32", tui.Warn: "33", tui.Bad: "31", tui.Dim: "2"}
+var ansi = map[tui.Style]string{tui.QR: "30;107", tui.Info: "36", tui.Good: "32", tui.Warn: "33", tui.Bad: "31", tui.Dim: "2"}
 
 // plainConsole is the line-by-line interface used for login and with --plain.
 type plainConsole struct{ c *cli }
 
 func (p plainConsole) Print(style tui.Style, text string) {
 	text = strings.TrimRight(text, "\n")
+	if style == tui.Plain && p.c.color {
+		lines := strings.Split(text, "\n")
+		for i, line := range lines {
+			lines[i] = tui.Highlight(line)
+		}
+		text = strings.Join(lines, "\n")
+	}
 	if code := ansi[style]; code != "" && p.c.color {
 		text = "\033[" + code + "m" + text + "\033[0m"
 	}
@@ -134,17 +149,21 @@ func clearScreen() {
 }
 
 func banner(color bool) {
-	if color {
-		fmt.Print("\033[36m")
-		defer fmt.Print("\033[0m")
+	for i, line := range []string{
+		" ██████╗ ██████╗  █████╗ ███╗   ███╗██╗██╗   ██╗███╗   ███╗\n",
+		"██╔════╝ ██╔══██╗██╔══██╗████╗ ████║██║██║   ██║████╗ ████║\n",
+		"██║  ███╗██████╔╝███████║██╔████╔██║██║██║   ██║██╔████╔██║\n",
+		"██║   ██║██╔══██╗██╔══██║██║╚██╔╝██║██║██║   ██║██║╚██╔╝██║\n",
+		"╚██████╔╝██║  ██║██║  ██║██║ ╚═╝ ██║██║╚██████╔╝██║ ╚═╝ ██║\n",
+		" ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝ ╚═════╝ ╚═╝     ╚═╝\n",
+		"                The decentralized network                  \n\n",
+	} {
+		if color {
+			// A gradient from cyan through blue to magenta.
+			line = fmt.Sprintf("\033[38;5;%dm%s\033[0m", []int{51, 45, 39, 33, 99, 135, 213}[i], line)
+		}
+		fmt.Print(line)
 	}
-	fmt.Print(" ██████╗ ██████╗  █████╗ ███╗   ███╗██╗██╗   ██╗███╗   ███╗\n")
-	fmt.Print("██╔════╝ ██╔══██╗██╔══██╗████╗ ████║██║██║   ██║████╗ ████║\n")
-	fmt.Print("██║  ███╗██████╔╝███████║██╔████╔██║██║██║   ██║██╔████╔██║\n")
-	fmt.Print("██║   ██║██╔══██╗██╔══██║██║╚██╔╝██║██║██║   ██║██║╚██╔╝██║\n")
-	fmt.Print("╚██████╔╝██║  ██║██║  ██║██║ ╚═╝ ██║██║╚██████╔╝██║ ╚═╝ ██║\n")
-	fmt.Print(" ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝╚═╝ ╚═════╝ ╚═╝     ╚═╝\n")
-	fmt.Print("                The decentralized network                  \n\n")
 }
 
 // clean makes untrusted text safe for the terminal.
@@ -330,7 +349,10 @@ func (c *cli) History(id string) ([]tui.Message, error) {
 	}
 	out := make([]tui.Message, len(messages))
 	for i, m := range messages {
-		out[i] = tui.Message{Outgoing: m.Outgoing, Text: m.Text, Time: m.Time, Mark: marks[m.State]}
+		out[i] = tui.Message{Outgoing: m.Outgoing, Text: m.Text, Time: m.Time}
+		if m.Outgoing {
+			out[i].Mark = marks[m.State]
+		}
 	}
 	return out, nil
 }
@@ -356,7 +378,7 @@ func (c *cli) Command(line string, _ tui.Console) (bool, error) {
 	return c.run(cmd, rest)
 }
 
-var marks = map[core.MessageState]string{core.StatePending: "queued", core.StateFailed: "failed", core.StateSent: "unconfirmed"}
+var marks = map[core.MessageState]string{core.StateDelivered: "delivered", core.StatePending: "queued", core.StateFailed: "failed", core.StateSent: "unconfirmed"}
 
 // RunCLI returns the process exit code.
 func RunCLI(opts options) int {
@@ -458,6 +480,7 @@ func RunCLI(opts options) int {
 		Mode:     opts.mode,
 		DBPath:   dbPath,
 		ProxyURL: opts.proxy,
+		Port:     opts.port,
 		OnEvent:  c.onEvent,
 		Auth:     c.auth,
 	}, password)
@@ -479,7 +502,8 @@ func RunCLI(opts options) int {
 		}
 	} else {
 		c.println("[START] Mode:", node.Mode())
-		c.println("[ID] Gramium ID:", node.GetIDs()["gramium"])
+		c.warnNetwork()
+		c.printID()
 		c.println("\n[INFO] Enter a command (/help for list)")
 		c.loop()
 	}
@@ -510,8 +534,9 @@ func (c *cli) runTUI() error {
 
 	app := tui.New(c, c.color)
 	c.con = app
-	app.Print(tui.Good, "Your ID: "+c.node.GetIDs()["gramium"])
+	c.warnNetwork()
 	app.Print(tui.Dim, "Add a contact: /add <name> <id>   Proxy: /proxy   All commands: /help")
+	c.printID() // last, so that the whole QR code is on screen
 	c.app.Store(app)
 	defer func() {
 		c.app.Store(nil)
@@ -565,8 +590,8 @@ func unquote(s string) string {
 	return s
 }
 
-func suffix(state core.MessageState) string {
-	if mark := marks[state]; mark != "" {
+func suffix(m core.Message) string {
+	if mark := marks[m.State]; mark != "" && m.Outgoing {
 		return " (" + mark + ")"
 	}
 	return ""
@@ -598,7 +623,6 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 
 	case "/me":
 		m := node.GetMyMeta()
-		c.println("[ID]", node.GetIDs()["gramium"])
 		//TOX DISABLED!!!
 		//
 		//if toxID, ok := ids["tox"]; ok {
@@ -610,6 +634,7 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 		//TOX DISABLED!!!
 		c.printf("[USER] Username: %s\n[DISPLAY] %s\n[BIO] %s\n[STATUS] %s\n[CLIENT] %s v%s\n",
 			clean(m.Username), clean(m.DisplayName), clean(m.Bio), clean(m.Status), m.ClientName, m.ClientVersion)
+		c.printID()
 
 	case "/setmeta":
 		key, value := cut(rest)
@@ -625,6 +650,11 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 		s := node.GetStatus()
 		c.printf("Peer ID:    %s\nMode:       %s\nContacts:   %d\nConnected:  %d peers\nBootstrap:  %d ok, %d failed\n",
 			s.PeerID, s.Mode, s.ContactsCount, s.ConnectedPeers, s.BootstrapOK, s.BootstrapFailed)
+		network := "private"
+		if s.PublicDHT {
+			network = "public"
+		}
+		c.printf("Network:    %s DHT, %d peers in routing table\n", network, s.RoutingTable)
 		for _, a := range s.ConnectedAddrs {
 			c.println("    [ONLINE]", a)
 		}
@@ -641,16 +671,49 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 			c.println(" ", a)
 		}
 
+	case "/ping":
+		if len(args) != 1 {
+			return false, usage("/ping <name|id>")
+		}
+		report, err := node.Ping(args[0])
+		if err != nil {
+			return false, err
+		}
+		for _, line := range report {
+			c.println("[INFO]", clean(line))
+		}
+
+	case "/metrics":
+		for _, line := range c.Metrics() {
+			c.con.Print(line.Style, line.Text)
+		}
+
+	case "/lan", "/pex":
+		return false, c.discoveryCommand(cmd, args)
+
 	case "/bootstrap":
 		sub, addr := cut(rest)
 		switch {
+		case sub == "public" && (addr == "on" || addr == "off"):
+			if err := node.SetPublicBootstrap(addr == "on"); err != nil {
+				return false, err
+			}
+			if addr == "off" {
+				c.println("[OK] Private network: only your bootstrap nodes and direct addresses are used")
+			} else {
+				c.println("[OK] Public libp2p network enabled")
+			}
 		case sub == "list":
 			peers, err := node.ListBootstrapPeers()
 			if err != nil {
 				return false, err
 			}
 			if len(peers) == 0 {
-				c.println("[INFO] None configured; libp2p default nodes are used")
+				if node.PublicBootstrap() {
+					c.println("[INFO] None configured; libp2p default nodes are used")
+				} else {
+					c.println("[INFO] None configured and public nodes are off")
+				}
 			}
 			for i, p := range peers {
 				c.printf("  %d. %s\n", i+1, p)
@@ -666,7 +729,7 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 			}
 			c.println("[OK] Removed")
 		default:
-			return false, usage("/bootstrap list|add|remove [multiaddr]")
+			return false, usage("/bootstrap list | add <addr> | remove <addr> | public on|off")
 		}
 
 	case "/changepass":
@@ -679,6 +742,7 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 		if err := node.SwitchMode(args[0]); err != nil {
 			return false, err
 		}
+		c.warnNetwork()
 		c.println("[OK] Mode:", node.Mode())
 
 	case "/add":
@@ -820,7 +884,7 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 			if m.Outgoing {
 				direction = "→"
 			}
-			c.printf("  %s [%s] %s%s\n", direction, m.Time.Format("2006-01-02 15:04"), clean(m.Text), suffix(m.State))
+			c.printf("  %s [%s] %s%s\n", direction, m.Time.Format("2006-01-02 15:04"), clean(m.Text), suffix(m))
 		}
 
 	case "/verify":
@@ -834,11 +898,12 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 		if err != nil {
 			return false, err
 		}
-		c.printf("[IP] %s (%s/%s/%s - %.4f,%.4f); TZ: %s; ISP: %s; AS: %s\n",
-			info.Query, info.Country, info.RegionName, info.City, info.Lat, info.Lon, info.Timezone, info.Isp, info.As)
+		c.printf("[IP] %s (%s/%s/%s - %.4f,%.4f); TZ: %s; ISP: %s; AS: %d\n",
+			info.Query, info.Country, info.RegionName, info.City, info.Lat, info.Lon, info.Timezone.ID, info.Connection.ISP, info.Connection.ASN)
 
 	case "/decryptdb":
 		c.println("[WARNING] The copy is NOT encrypted and contains your messages and private key.")
+		c.println("[WARNING] It will be written to", node.DecryptedExportPath())
 		answer, err := c.con.Ask("Continue? (y/N): ", false)
 		if err != nil || !strings.EqualFold(answer, "y") {
 			return false, err
@@ -953,6 +1018,7 @@ func (c *cli) proxy(args []string) error {
 		return err
 	}
 	c.println("[OK] Proxy saved and applied:", core.RedactProxy(args[0]))
+	c.warnNetwork()
 	if u, err := url.Parse(args[0]); err == nil {
 		conn, err := net.DialTimeout("tcp", u.Host, 5*time.Second)
 		if err != nil {
@@ -1033,4 +1099,29 @@ func (c *cli) header(rest string) error {
 	}
 	c.println("[OK] Headers updated; contacts receive them with your next message")
 	return nil
+}
+
+// printID shows the own ID and the same text as a QR code.
+func (c *cli) printID() {
+	id := c.node.GetIDs()["gramium"]
+	c.con.Print(tui.Good, "Your ID: "+id)
+	code, err := qr.Encode(id)
+	if err != nil {
+		c.println("[WARNING] No QR code:", err)
+		return
+	}
+	// Scanners need dark on light: black on white with colours, inverted characters without.
+	for _, line := range code.Lines(c.color) {
+		c.con.Print(tui.QR, line)
+	}
+}
+
+// warnNetwork states the limits of the current network settings.
+func (c *cli) warnNetwork() {
+	if warning := safe.ProxyWarning(c.node.Proxy()); warning != "" {
+		c.println("[WARNING]", warning)
+	}
+	if c.node.Mode() == core.ModeAnonymity {
+		c.println("[WARNING] anonymity mode only hides your address behind the proxy; it does not make you anonymous")
+	}
 }

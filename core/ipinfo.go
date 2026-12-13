@@ -12,24 +12,24 @@ import (
 )
 
 type IPInfo struct {
-	Status      string  `json:"status"`
-	Country     string  `json:"country"`
-	CountryCode string  `json:"countryCode"`
-	Region      string  `json:"region"`
-	RegionName  string  `json:"regionName"`
-	City        string  `json:"city"`
-	Zip         string  `json:"zip"`
-	Lat         float64 `json:"lat"`
-	Lon         float64 `json:"lon"`
-	Timezone    string  `json:"timezone"`
-	Isp         string  `json:"isp"`
-	Org         string  `json:"org"`
-	As          string  `json:"as"`
-	Query       string  `json:"query"`
+	Query      string  `json:"ip"`
+	Success    bool    `json:"success"`
+	Country    string  `json:"country"`
+	RegionName string  `json:"region"`
+	City       string  `json:"city"`
+	Lat        float64 `json:"latitude"`
+	Lon        float64 `json:"longitude"`
+	Connection struct {
+		ASN uint32 `json:"asn"`
+		Org string `json:"org"`
+		ISP string `json:"isp"`
+	} `json:"connection"`
+	Timezone struct {
+		ID string `json:"id"`
+	} `json:"timezone"`
 }
 
-// GetIPInfo asks ip-api.com for the public IP. The free endpoint is plain HTTP, so
-// the network path (or proxy exit) can read and alter the answer.
+// GetIPInfo asks ipwho.is over HTTPS for the public IP address.
 func (n *Node) GetIPInfo() (*IPInfo, error) {
 	tr := &http.Transport{DisableKeepAlives: true} // Proxy is nil: environment variables are ignored
 	if proxyURL := n.Proxy(); proxyURL != "" {
@@ -41,7 +41,7 @@ func (n *Node) GetIPInfo() (*IPInfo, error) {
 	}
 	ctx, cancel := context.WithTimeout(n.ctx, 20*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://ip-api.com/json/", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://ipwho.is/", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -54,11 +54,11 @@ func (n *Node) GetIPInfo() (*IPInfo, error) {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&info); err != nil {
 		return nil, err
 	}
-	if info.Status != "success" {
-		return nil, errors.New("ip-api.com returned an error")
+	if !info.Success {
+		return nil, errors.New("ipwho.is returned an error")
 	}
-	for _, s := range []*string{&info.Country, &info.CountryCode, &info.Region, &info.RegionName, &info.City,
-		&info.Zip, &info.Timezone, &info.Isp, &info.Org, &info.As, &info.Query} {
+	for _, s := range []*string{&info.Query, &info.Country, &info.RegionName, &info.City,
+		&info.Connection.Org, &info.Connection.ISP, &info.Timezone.ID} {
 		*s = safe.Text(*s, 100)
 	}
 	return &info, nil
