@@ -72,8 +72,7 @@ const helpText = `
 
   DANGEROUS
     /decryptdb                   write an UNENCRYPTED copy of the database
-    /purge                       delete all data
-`
+    /purge                       delete all data`
 
 type cli struct {
 	in      *bufio.Reader
