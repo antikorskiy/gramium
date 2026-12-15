@@ -29,6 +29,7 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 
+	"gramium/internal/grouplog"
 	"gramium/internal/safe"
 )
 
@@ -65,6 +66,8 @@ type PeerMeta struct {
 	Status        string   `json:"status"`
 	Features      []string `json:"features,omitempty"`
 	Headers       []Header `json:"headers,omitempty"`
+	SealKey       string   `json:"seal_key,omitempty"` // for messages left in a mailbox
+	Mailboxes     []string `json:"mailboxes,omitempty"`
 }
 
 type EventKind int
@@ -74,6 +77,7 @@ const (
 	EventDelivered                  // a queued message was delivered
 	EventFailed                     // a queued message expired
 	EventWarning                    // Text describes the problem
+	EventNotice                     // Text is the outcome of a background task
 )
 
 // Event is how the core reports to a user interface. It may arrive on any goroutine.
@@ -88,7 +92,8 @@ type Config struct {
 	Mode     string
 	DBPath   string
 	ProxyURL string
-	Port     int // fixed listening port; 0 picks a random one
+	Port     int    // fixed listening port; 0 picks a random one
+	Version  string // build version told to contacts; empty keeps the stored one
 	OnEvent  func(Event)
 	Auth     *AuthManager // optional; reuse one that already holds the lock
 }
@@ -139,6 +144,12 @@ type Node struct {
 	streamMu   sync.Mutex
 	streams    map[peer.ID]int
 	peerLimit  safe.RateLimiter
+	mailLimit  safe.RateLimiter
+	groupLimit safe.RateLimiter
+
+	groupMu    sync.Mutex
+	groups     map[string]*grouplog.Log // loaded on first use
+	groupWake  chan struct{}
 	totalLimit safe.RateLimiter
 }
 
@@ -168,8 +179,14 @@ func NewNode(cfg *Config, password string) (_ *Node, err error) {
 			lanPeers: make(map[peer.ID]time.Time),
 			pexLimit: safe.RateLimiter{Max: 2, Window: time.Minute},
 		},
+		mailLimit:  safe.RateLimiter{Max: 60, Window: time.Minute},
+		groupLimit: safe.RateLimiter{Max: 120, Window: time.Minute},
+		groupWake:  make(chan struct{}, 1),
 		peerLimit:  safe.RateLimiter{Max: MaxMessagesPerPeer, Window: 10 * time.Second},
 		totalLimit: safe.RateLimiter{Max: maxMessagesTotal, Window: 10 * time.Second},
+	}
+	if cfg.Version != "" {
+		n.myMeta.ClientVersion = cfg.Version
 	}
 	defer func() {
 		if err != nil {
@@ -202,6 +219,9 @@ func NewNode(cfg *Config, password string) (_ *Node, err error) {
 		return nil, err
 	}
 	if err = n.loadOrGenerateKeys(); err != nil {
+		return nil, err
+	}
+	if err = n.loadMail(); err != nil {
 		return nil, err
 	}
 	h, kad, err := n.startNetwork(cfg.Mode, dial, n.private)
@@ -248,6 +268,15 @@ func (n *Node) Start() error {
 		return errors.New("node is stopped")
 	}
 	go n.outboxLoop()
+	if n.begin() {
+		go n.expiryLoop()
+	}
+	if n.begin() {
+		go n.mailLoop()
+	}
+	if n.begin() {
+		go n.groupLoop()
+	}
 	return nil
 }
 
@@ -371,7 +400,7 @@ func (n *Node) startNetwork(mode string, dial safe.DialFunc, private bool) (host
 		// publicly reachable; the NAT service lets peers find out whether they are.
 		opts = append(opts, libp2p.EnableRelayService(), libp2p.EnableNATService())
 	}
-	dhtOpts = append(dhtOpts, dht.Mode(dhtMode(dial != nil)))
+	dhtOpts = append(dhtOpts, dht.Mode(dhtMode(private, dial != nil)))
 	if private {
 		// A separate protocol name keeps this DHT apart from the public one. It is not access control.
 		dhtOpts = append(dhtOpts, dht.ProtocolPrefix(protocol.ID("/gramium")))
@@ -383,6 +412,10 @@ func (n *Node) startNetwork(mode string, dial safe.DialFunc, private bool) (host
 	}
 	close(ready)
 	h.SetStreamHandler(protocolID, n.handleStream)
+	h.SetStreamHandler(fileProtocol, n.handleFile)
+	h.SetStreamHandler(mailboxProtocol, n.handleMailbox)
+	h.SetStreamHandler(groupProtocol, n.handleGroup)
+	h.SetStreamHandler(extProtocol, func(s network.Stream) { s.Reset() })
 
 	kad, err := dht.New(h, dhtOpts...)
 	if err != nil {

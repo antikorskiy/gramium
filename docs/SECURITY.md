@@ -50,13 +50,70 @@ Then: sender meta, receiver meta, message frame, acknowledgement. The acknowledg
 
 ## Helping the network
 
-Every directly connected node is a DHT server and enables the libp2p relay and AutoNAT services.
-There is no switch. Behind a proxy the node is a DHT client and relays nothing.
+Every directly connected node enables the libp2p relay and AutoNAT services and serves the DHT
+once libp2p confirms that it is publicly reachable. Behind NAT or a proxy it only asks.
+The relay also starts only on a public address. Strangers then use your bandwidth,
+within libp2p's default per-connection time and data limits.
 
-- A node behind NAT also announces itself as a DHT server. Others fail to dial it, which slows lookups,
-  including lookups of other people in the public network.
-- The relay starts only when libp2p confirms a public address. Strangers then use your bandwidth,
-  within libp2p's default per-connection time and data limits.
+## Disappearing messages
+
+`/timer` sets a lifetime for new messages in one chat. The sender counts from writing, the receiver
+from receipt. This is a request, not enforcement: the other side can modify the client, take
+screenshots or keep backups. Your own `.bak` file and exported copies are not cleaned.
+
+## Safety numbers
+
+`/safety` shows 60 digits derived from both peer IDs. Comparing them out of band rules out
+a substituted ID. It says nothing about a compromised device.
+
+## Files
+
+Files go over `/gramium/file/1.0.0` inside the same second encryption layer, over direct connections only.
+Only saved contacts are accepted. Received files are stored **unencrypted** in `files/` next to the database;
+`/purge` deletes that folder. Treat every received file as untrusted.
+
+## Groups
+
+A group is an append-only DAG of events. Each event is signed with its author's Ed25519 identity key.
+The group ID is the SHA-256 of the first event, so it fixes the creator. Every replica checks signatures
+and permissions itself; a relaying member cannot forge or alter events. Events travel only between current
+members over `/gramium/group/1.0.0`, inside the second encryption layer. There is no group key, no server
+and no DHT record of the group.
+
+Roles: the creator sets roles; creator and admins add and remove members and rename; moderators delete
+messages. A removal beats every concurrent event of the removed member, including backdated ones. An
+honest message written before its author heard of the removal is hidden too.
+
+Limits and risks:
+
+- **New members receive the whole history.**
+- A removed member keeps what it received. Deleting or editing does not erase the signed original.
+- Signatures make authorship provable to third parties: no deniability.
+- Members see each other's peer IDs and connect directly, so they can learn IP addresses (use a proxy).
+- A malicious member can send different branches to different peers; replicas converge after syncing.
+- Event timestamps are claimed by authors.
+- Links are encoded, not encrypted: anyone who reads an invitation or its QR code can use it.
+- An invitation link is a bearer secret: single use, 7 days, redeemed only through its creator.
+- Events are not signed with a post-quantum algorithm; transport encryption is post-quantum hybrid.
+
+## Mailboxes
+
+A mailbox is a contact's node that holds messages while you are offline. Serving is off by default.
+Messages are sealed to the recipient (X25519 + ML-KEM-1024), signed by the sender and bound to the contact's
+shared key if one is set. The mailbox cannot read them, but sees both peer IDs, sizes and times.
+It can drop or delay messages. Unlike direct messages, **mailbox messages have no forward secrecy**:
+whoever later steals your database and a recorded sealed message can decrypt it.
+They are kept for at most 7 days.
+
+## Releases
+
+Release files carry a GitHub build attestation:
+
+```
+gh attestation verify gramium-linux-amd64 --repo antikorskiy/gramium
+```
+
+It proves where a file was built, not that the source is safe.
 
 ## Discovery
 

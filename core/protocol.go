@@ -48,7 +48,7 @@ const (
 
 // layerConfig builds the second layer for a stream with remote. The expected identity
 // is taken from the peer ID itself, not from what Noise reports.
-func (n *Node) layerConfig(initiator, responder, remote peer.ID) (pq.Config, error) {
+func (n *Node) layerConfig(proto protocol.ID, initiator, responder, remote peer.ID) (pq.Config, error) {
 	public, err := remote.ExtractPublicKey()
 	if err != nil {
 		return pq.Config{}, fmt.Errorf("peer ID carries no public key: %w", err)
@@ -58,7 +58,7 @@ func (n *Node) layerConfig(initiator, responder, remote peer.ID) (pq.Config, err
 		return pq.Config{}, err
 	}
 	return pq.Config{
-		Context: []byte(string(protocolID) + "|" + initiator.String() + "|" + responder.String()),
+		Context: []byte(string(proto) + "|" + initiator.String() + "|" + responder.String()),
 		PSK:     psk,
 		Sign:    n.PrivKey.Sign,
 		Verify: func(msg, sig []byte) bool {
@@ -125,7 +125,29 @@ func (n *Node) SetSharedKey(identifier, code string) error {
 type envelope struct {
 	ID   string `json:"id"`
 	Text string `json:"text"`
+	TTL  int64  `json:"ttl,omitempty"` // seconds until both sides delete it
+	Time int64  `json:"time,omitempty"`
 }
+
+func (e envelope) check() error {
+	if e.Text == "" || len(e.Text) > MaxMessageSize || len(e.ID) > 64 || e.TTL < 0 || e.TTL > int64(safe.MaxTTL/time.Second) {
+		return errors.New("invalid message")
+	}
+	return nil
+}
+
+// envelopeFor builds the wire form of a queued message.
+func (n *Node) envelopeFor(messageID int64, msgID, text string, sent time.Time) (envelope, error) {
+	env := envelope{ID: msgID, Text: text, Time: sent.Unix()}
+	var err error
+	if env.TTL, err = n.lifetime(messageID); err != nil {
+		return env, err
+	}
+	return env, nil
+}
+
+// extended reports whether the receiver must understand more than plain text.
+func (e envelope) extended() bool { return e.TTL > 0 }
 
 // SendResult describes a stored outgoing message. Reason explains why it is still queued.
 type SendResult struct {
@@ -229,6 +251,13 @@ func (n *Node) QueueMessage(to, text string) error {
 	return nil
 }
 
+// publish hands a draft row to the outbox.
+func (n *Node) publish(msg *Message) error {
+	msg.State = StatePending
+	_, err := n.DB.Exec("UPDATE messages SET state = ? WHERE id = ?", msg.State, msg.ID)
+	return err
+}
+
 func (n *Node) queue(to string, data []byte, proto string) (Message, error) {
 	var msg Message
 	if proto != "gramium" {
@@ -258,8 +287,20 @@ func (n *Node) queue(to string, data []byte, proto string) (Message, error) {
 	if _, err := rand.Read(id); err != nil {
 		return msg, err
 	}
-	msg, err = n.insertMessage(c.ID, true, string(data), hex.EncodeToString(id), StatePending)
+	msg, err = n.insertMessage(c.ID, true, string(data), hex.EncodeToString(id), stateDraft)
 	if err != nil {
+		return msg, err
+	}
+	ttl, err := n.timer(c.ID)
+	if err != nil {
+		return msg, err
+	}
+	if ttl > 0 {
+		if err := n.expireAfter(msg.ID, ttl); err != nil {
+			return msg, err
+		}
+	}
+	if err := n.publish(&msg); err != nil {
 		return msg, err
 	}
 	if err := n.save(); err != nil {
@@ -297,11 +338,20 @@ func (n *Node) flush(contactID int64, background bool) error {
 			return errors.New("contact is blocked")
 		}
 
-		var deliverErr error
 		if time.Since(msg.Time) > outboxTTL {
 			msg.State = StateFailed
-		} else if msg.State, deliverErr = n.deliver(c, envelope{ID: msgID, Text: msg.Text}); deliverErr != nil {
-			return deliverErr
+		} else {
+			env, err := n.envelopeFor(msg.ID, msgID, msg.Text, msg.Time)
+			if err != nil {
+				return err
+			}
+			if msg.State, err = n.deliver(c, env); err != nil {
+				// The peer is not reachable: leave the message in its mailbox if it has one.
+				if n.ctx.Err() != nil || n.deposit(c, env) != nil {
+					return err
+				}
+				msg.State = StateMailbox
+			}
 		}
 		if _, err := n.DB.Exec("UPDATE messages SET state = ? WHERE id = ?", msg.State, msg.ID); err != nil {
 			return err
@@ -347,6 +397,11 @@ func (n *Node) deliver(c Contact, env envelope) (MessageState, error) {
 	if err != nil {
 		return StatePending, fmt.Errorf("peer unreachable: %w", err)
 	}
+	// NewStream waits for identify, so the peer's protocol list is known here.
+	if env.extended() && !speaks(h, pid, extProtocol) {
+		stream.Reset()
+		return StatePending, errors.New("peer needs a newer Gramium for disappearing messages")
+	}
 	ok := false
 	defer func() {
 		if ok {
@@ -358,7 +413,7 @@ func (n *Node) deliver(c Contact, env envelope) (MessageState, error) {
 	if err := stream.SetDeadline(time.Now().Add(StreamTimeout)); err != nil {
 		return StatePending, err
 	}
-	layer, err := n.layerConfig(n.PeerID, pid, pid)
+	layer, err := n.layerConfig(protocolID, n.PeerID, pid, pid)
 	if err != nil {
 		return StatePending, err
 	}
@@ -489,7 +544,7 @@ func (n *Node) receive(stream network.Stream, pid peer.ID) error {
 	if err := stream.SetDeadline(now.Add(StreamTimeout)); err != nil {
 		return err
 	}
-	layer, err := n.layerConfig(pid, n.PeerID, pid)
+	layer, err := n.layerConfig(protocolID, pid, n.PeerID, pid)
 	if err != nil {
 		return err
 	}
@@ -518,23 +573,36 @@ func (n *Node) receive(stream network.Stream, pid peer.ID) error {
 	if err := json.Unmarshal(frame, &env); err != nil {
 		return err
 	}
-	if env.Text == "" || len(env.Text) > MaxMessageSize || len(env.ID) > 64 {
-		return errors.New("invalid message")
+	if err := env.check(); err != nil {
+		return err
 	}
+	if err := n.store(pid, remote, env); err != nil {
+		return err
+	}
+	// ACK only after the message is encrypted on disk.
+	if _, err := secure.Write([]byte{ackByte}); err != nil {
+		return err
+	}
+	return nil
+}
 
+// store saves a checked incoming message once. remote is nil for mail.
+func (n *Node) store(pid peer.ID, remote *PeerMeta, env envelope) error {
 	// Serialise storing, so a retried message cannot be inserted twice.
 	n.receiveMu.Lock()
 	defer n.receiveMu.Unlock()
 
-	c, err = n.ensureContact(pid.String(), true)
+	c, err := n.ensureContact(pid.String(), true)
 	if err != nil {
 		return err
 	}
-	if err := n.updateContactMeta(c.ID, remote); err != nil {
-		return err
-	}
-	if c, err = n.contactWhere("id = ?", c.ID); err != nil {
-		return err
+	if remote != nil {
+		if err := n.updateContactMeta(c.ID, remote); err != nil {
+			return err
+		}
+		if c, err = n.contactWhere("id = ?", c.ID); err != nil {
+			return err
+		}
 	}
 	duplicate := false
 	if env.ID != "" {
@@ -550,16 +618,17 @@ func (n *Node) receive(stream network.Stream, pid peer.ID) error {
 		if msg, err = n.insertMessage(c.ID, false, env.Text, env.ID, StateDelivered); err != nil {
 			return err
 		}
+		if env.TTL > 0 {
+			if err := n.expireAfter(msg.ID, time.Duration(env.TTL)*time.Second); err != nil {
+				return err
+			}
+		}
 	}
 	if err := n.save(); err != nil {
 		return err
 	}
 	if !duplicate {
 		n.emit(Event{Kind: EventMessage, Contact: c, Message: msg})
-	}
-	// ACK only after the message is encrypted on disk.
-	if _, err := secure.Write([]byte{ackByte}); err != nil {
-		return err
 	}
 	return nil
 }

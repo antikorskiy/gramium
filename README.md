@@ -20,7 +20,11 @@ The codebase contains commented fragments related to the **Tox** protocol, but *
 - **Contacts**: local names that peers cannot change, blocking, rate limits for incoming messages.
 - **Local discovery (LSD)**: UDP multicast `239.255.71.82:47821`; works without internet.
 - **Peer exchange (PeX)**: Gramium nodes share addresses; contacts are never listed.
-- **Every node helps the network**: DHT server and relay service, without settings. Not behind a proxy.
+- **Every node helps the network**: relay service, and DHT server when publicly reachable.
+- **Disappearing messages**, history search and deletion, safety numbers, sound notification.
+- **File transfer** up to 100 MiB over a direct connection.
+- **Group chats** up to 50 members: signed replicated history, roles, invitation links, no server.
+- **Offline delivery** through a contact's always-on node (mailbox).
 - **QR code** of your ID at start and in `/me`.
 - **Metrics view**: peers, speed, DHT, discovery, messages.
 - **libp2p** with Kademlia DHT and Noise transport encryption.
@@ -59,6 +63,16 @@ go test -race ./...                 # needs a C compiler
 go build -o gramium ./frontend      # Windows: gramium.exe
 ./build.sh                          # all platforms; Windows: build.bat
 ```
+
+---
+
+### Release
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+CI tests, builds all targets and publishes a GitHub release with `checksums.txt`.
+A tag with a hyphen (`v0.1.0-rc1`) makes a pre-release.
 
 ---
 
@@ -106,6 +120,11 @@ The proxy is stored in the encrypted database and used from the first connection
 
 ## ⌨️ Commands
 
+A peer ID has two forms, both accepted everywhere: the usual one (52 characters) and a packed one (43 characters, the public key in base64url).
+Invitations are `gramium:group/<binary data in base64url>`.
+
+In a chat, a line without `/` is sent as a message. A line starting with `/` is a command and is never sent.
+
 | Command | Description |
 |---------|-------------|
 | `/help`, `/exit` | Help; save and quit |
@@ -125,8 +144,25 @@ The proxy is stored in the encrypted database and used from the first connection
 | `/ping <contact>` | Check DHT lookup and connection |
 | `/metrics` | Same data as the Metrics view |
 | `/lan on\|off`, `/pex on\|off` | Multicast discovery; peer exchange (both on by default) |
+| `/search <text>`, `/delete <id\|last>`, `/clear` | Search; delete locally |
+| `/timer [off\|30s\|5m\|2h\|7d]` | Disappearing messages in a chat |
+| `/safety [verified\|unverify]` | Compare safety numbers |
+| `/qr [text\|addr <n>]` | QR code of your ID, any text or an address |
+| `/sendfile <name> <path>` | Send a file |
+| `/group create\|list\|invite\|join\|add\|remove\|role\|rename\|edit\|del\|info\|leave` | Group chats |
+| `/mailbox add\|remove\|serve\|list` | Offline delivery |
+| `/bell on\|off` | Sound for new messages |
 | `/decryptdb` | Export an **unencrypted** database, including the private key |
 | `/purge` | Delete all data |
+
+### Offline delivery
+
+On the always-on node: `/add bob <bob-id>`, then `/mailbox serve on`.
+On Bob's node: `/add box <address-from-/addr>`, then `/mailbox add box`, then send a message to each contact.
+
+### Testing on one computer
+
+Run two copies with different `--data-dir` values and add each other's `/ip4/127.0.0.1/...` address.
 
 ### Two peers on one network
 Run `/addr` on one side. On the other: `/add alice /ip4/192.168.1.5/tcp/40000/p2p/12D3KooW…`, then `/send alice hi`.

@@ -48,12 +48,15 @@ type discoveryStats struct {
 	pexLimit   safe.RateLimiter
 }
 
-// dhtMode: every node serves the DHT. Behind a proxy nobody can dial it, so it only asks.
-func dhtMode(proxied bool) dht.ModeOpt {
-	if proxied {
+// dhtMode serves the DHT when the node is publicly reachable. Behind a proxy it only asks.
+func dhtMode(private, proxied bool) dht.ModeOpt {
+	switch {
+	case proxied:
 		return dht.ModeClient
+	case private: // a small private network has no public nodes to tell it who can serve
+		return dht.ModeAutoServer
 	}
-	return dht.ModeServer
+	return dht.ModeAuto
 }
 
 // startDiscovery starts LSD and PeX. Behind a proxy both stay off: they would dial outside it

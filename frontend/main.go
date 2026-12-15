@@ -2,10 +2,14 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"os"
 
 	"gramium/core"
 )
+
+// version is set by release builds: -ldflags "-X main.version=v1.2.3".
+var version = "dev"
 
 type options struct {
 	proxy   string
@@ -22,7 +26,12 @@ func main() {
 	flag.Bool("cli", true, "run in CLI mode (the only mode until the GUI exists)")
 	plain := flag.Bool("plain", false, "line-by-line interface instead of the full-screen one")
 	port := flag.Int("port", 0, "fixed listening port, for running your own bootstrap node")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("gramium", version)
+		return
+	}
 
 	opts := options{port: *port, plain: *plain, proxy: *proxy, dataDir: *dataDir, mode: core.ModeSpeed}
 	if *anonymity {

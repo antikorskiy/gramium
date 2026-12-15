@@ -139,6 +139,9 @@ func (a *App) body(w, h int) []cell {
 				lines = append(lines, cell{style: brightBlue, text: "── " + d + " ──"})
 			}
 			who, style := name, nameColor(a.current)
+			if m.Who != "" {
+				who, style = m.Who, nameColor(m.Who)
+			}
 			if m.Outgoing {
 				who, style = "you", brightGreen
 			}
@@ -200,6 +203,8 @@ func (a *App) sidebar(w, h int) []string {
 			mark, style = "✕ ", red
 		case c.Unknown:
 			mark, style = "? ", yellow
+		case c.Group:
+			mark = "# "
 		}
 		label := mark + sanitize(c.Name)
 		badge := ""

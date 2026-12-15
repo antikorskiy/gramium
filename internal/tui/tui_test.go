@@ -264,3 +264,20 @@ func TestArrowsScrollAndCtrlPRecallsInput(t *testing.T) {
 		t.Fatalf("%q", string(a.input))
 	}
 }
+
+func TestCommandsNeverBecomeMessages(t *testing.T) {
+	for _, secret := range []string{"/key bob set abc123", "/proxy socks5://u:p@h:1", "/group join gramium:group/x?invite=t"} {
+		if got := echo(secret); strings.Contains(got, "abc123") || strings.Contains(got, "u:p") || strings.Contains(got, "invite") {
+			t.Fatal(got)
+		}
+	}
+	b := &fake{}
+	a := New(b, false)
+	a.current = "p1"
+	a.busy, a.asking = true, true // /changepass is about to prompt
+	a.input = []rune("my password")
+	a.submit()
+	if string(a.input) != "my password" {
+		t.Fatal("sent while a command was going to ask")
+	}
+}

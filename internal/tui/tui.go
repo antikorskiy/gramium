@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // Style colours a line of console output.
@@ -27,6 +28,7 @@ type Contact struct {
 	Name    string
 	Unknown bool
 	Blocked bool
+	Group   bool
 }
 
 // Line is one row of the metrics view.
@@ -43,6 +45,7 @@ type Message struct {
 	Text     string
 	Time     time.Time
 	Mark     string // for example "queued"
+	Who      string // author in a group chat
 }
 
 // Console is what a command uses to talk to the user.
@@ -106,6 +109,9 @@ type App struct {
 	prompts  []*prompt
 	pasting  bool
 	busy     bool
+	asking   bool // the running command will ask a question
+	warned   bool // told the user to wait for the command
+	ring     bool // sound the terminal bell at the next draw
 	closed   bool
 
 	redraw  chan struct{}
@@ -141,6 +147,42 @@ func (a *App) Print(style Style, text string) {
 	a.addLines(view, style, text)
 	a.mu.Unlock()
 	signal(a.redraw)
+}
+
+// Notify adds text that no command of the user produced. It goes to the console,
+// or to the chat it is about, never into whichever chat a command is running in.
+func (a *App) Notify(chat string, style Style, text string) {
+	a.mu.Lock()
+	a.addLines(chat, style, text)
+	a.mu.Unlock()
+	signal(a.redraw)
+}
+
+// asksQuestion reports whether a command will prompt, so that what is typed
+// meanwhile may be a password or a yes, not a message.
+func asksQuestion(command string) bool {
+	f := strings.Fields(command)
+	switch f[0] {
+	case "/changepass", "/purge", "/decryptdb", "/clear":
+		return true
+	case "/group":
+		return len(f) > 1 && f[1] == "leave"
+	}
+	return false
+}
+
+// echo is how a command is shown to its author, without secrets.
+func echo(command string) string {
+	f := strings.Fields(command)
+	switch {
+	case f[0] == "/key" && len(f) > 2:
+		return "/key …"
+	case f[0] == "/proxy" && len(f) > 1:
+		return "/proxy …"
+	case f[0] == "/group" && len(f) > 2 && f[1] == "join":
+		return "/group join …"
+	}
+	return command
 }
 
 // addLines is called with the lock held.
@@ -191,6 +233,22 @@ func (a *App) Incoming(id string, isNew bool) {
 	}
 	a.mu.Unlock()
 	signal(a.refresh)
+}
+
+// Ring sounds the terminal bell, for a new message.
+func (a *App) Ring() {
+	a.mu.Lock()
+	a.ring = true
+	a.mu.Unlock()
+	signal(a.redraw)
+}
+
+func (a *App) takeRing() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ring := a.ring
+	a.ring = false
+	return ring
 }
 
 // Close stops Run. It is safe to call from any goroutine and more than once.
@@ -282,6 +340,9 @@ func (a *App) Run(in io.Reader, out io.Writer, size func() (int, int, error)) er
 	draw := func() {
 		if nw, nh, err := size(); err == nil && nw > 0 && nh > 0 {
 			w, h = nw, nh
+		}
+		if a.takeRing() {
+			io.WriteString(out, "\a")
 		}
 		if w > 0 {
 			io.WriteString(out, a.render(w, h))
@@ -470,18 +531,24 @@ func (a *App) submit() {
 		a.input, a.cursor = nil, 0
 		return
 	}
-	text = strings.TrimSpace(text)
+	// Invisible characters pasted before a slash must not turn a command into a message.
+	text = strings.TrimFunc(text, func(r rune) bool { return unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) })
 	if text == "" {
 		return
 	}
-	if a.busy && strings.HasPrefix(text, "/") {
-		return // keep the input until the running command ends
+	command := strings.HasPrefix(text, "/")
+	if a.busy && (command || a.asking) {
+		if !a.warned { // the input is kept
+			a.warned = true
+			a.addLines(a.current, Dim, "Wait for the command to finish, then press Enter again")
+		}
+		return
 	}
 	a.input, a.cursor, a.scroll = nil, 0, 0
 	// Command output belongs to the console, not to the metrics view.
 	if a.current == metricsView {
 		a.open("")
-		if !strings.HasPrefix(text, "/") {
+		if !command {
 			a.addLines("", Warn, "Press Tab to choose a contact, or type /help")
 			return
 		}
@@ -496,7 +563,7 @@ func (a *App) submit() {
 	a.histPos = len(a.history)
 
 	current := a.current
-	if !strings.HasPrefix(text, "/") {
+	if !command {
 		if current == "" {
 			a.addLines("", Warn, "Press Tab to choose a contact, or type /help")
 			return
@@ -513,13 +580,15 @@ func (a *App) submit() {
 	}
 	// Stay in the chat; the output appears under its messages.
 	a.busy, a.cmdView = true, current
+	a.asking, a.warned = asksQuestion(text), false
+	a.addLines(current, Dim, "› "+echo(text)+"  (only you see this)")
 	go func() {
 		quit, err := a.backend.Command(text, a)
 		if err != nil {
 			a.Print(Bad, err.Error())
 		}
 		a.mu.Lock()
-		a.busy = false
+		a.busy, a.asking = false, false
 		a.mu.Unlock()
 		if quit {
 			a.Close()

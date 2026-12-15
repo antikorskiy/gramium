@@ -37,7 +37,7 @@ type Metrics struct {
 	Status       StatusInfo
 	Uptime       time.Duration
 	Proxied      bool
-	DHTServer    bool // false only behind a proxy
+	DHTServer    bool // false behind a proxy: the DHT is client only there
 	Reachability string
 	LAN, PEX     bool // active now
 	LANPeers     int  // heard in the last two minutes
@@ -155,8 +155,8 @@ func (n *Node) Metrics() *Metrics {
 		COALESCE(SUM(is_outgoing = 1 AND state = ?), 0),
 		COALESCE(SUM(is_outgoing = 1 AND state = ?), 0),
 		COALESCE(SUM(is_outgoing = 1 AND state = ?), 0),
-		COALESCE(SUM(is_outgoing = 1 AND state = ?), 0)
-		FROM messages`, StateDelivered, StatePending, StateFailed, StateSent).
+		COALESCE(SUM(is_outgoing = 1 AND state IN (?, ?)), 0)
+		FROM messages`, StateDelivered, StatePending, StateFailed, StateSent, StateMailbox).
 		Scan(&m.Incoming, &m.Delivered, &m.Queued, &m.Failed, &m.Unconfirmed)
 	if info, err := os.Stat(n.Cfg.DBPath); err == nil {
 		m.DatabaseSize = info.Size()

@@ -538,6 +538,7 @@ func (am *AuthManager) PurgeDatabase(password string) error {
 		filepath.Join(dir, "meta.json"),
 		filepath.Join(dir, "gramium.log"),
 		filepath.Join(dir, "decrypted"),
+		filepath.Join(dir, "files"),
 	}
 	leftovers, _ := filepath.Glob(filepath.Join(dir, ".tmp-*"))
 	var errs []error

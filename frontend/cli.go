@@ -35,7 +35,8 @@ const helpText = `
     /help                        show this help
     /exit                        save and quit
     /status                      node status
-    /addr                        your direct addresses (share with a peer on the same network)
+    /addr                        your direct addresses and a QR code
+    /qr [text | addr <n>]        QR code of your ID, any text or an address
     /ip                          public IP and location (asks ipwho.is over HTTPS)
     /ping <name|id>              check DHT lookup and connection to a contact
 
@@ -48,7 +49,7 @@ const helpText = `
     /proxy [url|off]             show, add or remove the saved proxy
 
   CONTACTS
-    /add <name> <id> [id2]       id: peer ID, gramium:ID or /ip4/.../p2p/ID
+    /add <name> <id> [id2]       id: peer ID (52 or 43 characters) or /ip4/.../p2p/ID
     /list                        contacts and unknown senders
     /whois <name|id>             details
     /remove <name|id>            delete contact and history
@@ -56,10 +57,31 @@ const helpText = `
     /block <name|id>             ignore a peer
     /unblock <name|id>
 
-  MESSAGES
-    /send <name|id> <text>       send; queued and retried while the peer is offline
+  MESSAGES (in a chat, a line without / is sent; a line with / is never sent)
+    /send <name|id|#group> <text>  send; queued and retried while the peer is offline
+    /sendfile <name> <path>      send a file (both online, direct connection)
     /history <name|id> [n]       last n messages (default 20)
     /verify                      check history integrity
+    /search <text>               search this chat, or all chats from the console
+    /delete <id|last>            delete one message on this device (ids: /history, /search)
+    /clear                       delete the history of this chat on this device
+    /timer [off|30s|5m|2h|7d]    disappearing messages in this chat
+    /safety [verified|unverify]  compare the safety number with your contact
+    /bell [on|off]               sound for new messages
+    (in the console, name the contact first: /delete bob 5, /timer bob 1h)
+
+  GROUPS (up to 50 members, signed replicated history)
+    /group create <name> [contact]...   /group list
+    /group invite <group>               single-use link; /group join <link>
+    /group add|remove <group> <contact>
+    /group role <group> <contact> member|moderator|admin
+    /group rename|info|leave <group>
+    /group edit <group> <id> <text>     /group del <group> <id>
+
+  OFFLINE DELIVERY
+    /mailbox add|remove <contact>  let their node hold messages for you
+    /mailbox serve on|off          hold messages for your contacts
+    /mailbox list
 
   BOOTSTRAP
     /bootstrap list|add|remove [multiaddr]
@@ -291,36 +313,60 @@ func (c *cli) onEvent(e core.Event) {
 		logrus.Warn(e.Text)
 	}
 	label := clean(e.Contact.Label())
+	chat, group := e.Contact.PeerID, ""
+	if e.Message.Group != "" {
+		chat = "#" + e.Message.Group
+		if g, err := c.node.FindGroup(chat); err == nil {
+			group = "#" + clean(g.Name) + " "
+		}
+	}
 	var style tui.Style
 	var line string
 	switch e.Kind {
 	case core.EventMessage:
-		style, line = tui.Info, fmt.Sprintf("[MESSAGE] [%s] %s", label, clean(e.Message.Text))
+		style, line = tui.Info, fmt.Sprintf("[MESSAGE] %s[%s] %s", group, label, clean(e.Message.Text))
 	case core.EventDelivered:
 		style, line = tui.Good, "[OK] Queued message to "+label+" was sent"
+		if e.Message.State == core.StateMailbox {
+			line = "[OK] Queued message to " + label + " was left in the mailbox"
+		}
 	case core.EventFailed:
 		style, line = tui.Bad, "[ERROR] Gave up on a queued message to "+label
 	case core.EventWarning:
 		style, line = tui.Warn, "[WARNING] "+clean(e.Text)
+	case core.EventNotice:
+		line = clean(e.Text)
+		style = styleOf(line)
 	}
 	if app := c.app.Load(); app != nil {
 		switch {
 		case e.Kind == core.EventMessage:
-			app.Incoming(e.Contact.PeerID, true)
-			if e.Contact.Name == "" {
-				app.Print(tui.Warn, "Message from "+label+"\nSave: /add <name> "+e.Contact.PeerID)
+			if c.node.Bell() {
+				app.Ring()
 			}
-		case e.Kind == core.EventWarning:
-			app.Print(style, line)
+			app.Incoming(chat, true)
+			if e.Contact.Name == "" && group == "" {
+				app.Notify("", tui.Warn, "Message from "+label+"\nSave: /add <name> "+e.Contact.PeerID)
+			}
+		case e.Kind == core.EventWarning, e.Kind == core.EventNotice:
+			app.Notify(e.Contact.PeerID, style, line)
 		default:
-			app.Incoming(e.Contact.PeerID, false)
-			app.Print(style, line)
+			app.Incoming(chat, false)
+			if e.Message.Group == "" { // one line per member would flood the chat
+				app.Notify(chat, style, line)
+			}
 		}
+		return
+	}
+	if e.Kind == core.EventDelivered && e.Message.Group != "" {
 		return
 	}
 	c.out.Lock()
 	defer c.out.Unlock()
 	fmt.Println()
+	if e.Kind == core.EventMessage && c.node.Bell() {
+		fmt.Print("\a")
+	}
 	plainConsole{c}.Print(style, line)
 	fmt.Print("> ")
 }
@@ -333,6 +379,13 @@ func (c *cli) Contacts() ([]tui.Contact, error) {
 		return nil, err
 	}
 	var out []tui.Contact
+	groups, err := c.node.Groups()
+	if err != nil {
+		return nil, err
+	}
+	for _, g := range groups {
+		out = append(out, tui.Contact{ID: "#" + g.ID, Name: g.Name, Group: true})
+	}
 	for _, k := range contacts {
 		if k.PeerID != "" {
 			out = append(out, tui.Contact{ID: k.PeerID, Name: k.ShortLabel(), Unknown: k.Name == "", Blocked: k.Blocked})
@@ -342,13 +395,17 @@ func (c *cli) Contacts() ([]tui.Contact, error) {
 }
 
 func (c *cli) History(id string) ([]tui.Message, error) {
-	messages, err := c.node.History(id, 500)
+	history := c.node.History
+	if strings.HasPrefix(id, "#") {
+		history = c.node.GroupHistory
+	}
+	messages, err := history(id, 500)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]tui.Message, len(messages))
 	for i, m := range messages {
-		out[i] = tui.Message{Outgoing: m.Outgoing, Text: m.Text, Time: m.Time}
+		out[i] = tui.Message{Outgoing: m.Outgoing, Text: m.Text, Time: m.Time, Who: m.Sender}
 		if m.Outgoing {
 			out[i].Mark = marks[m.State]
 		}
@@ -366,6 +423,9 @@ func (c *cli) Status() []string {
 }
 
 func (c *cli) Send(id, text string) error {
+	if strings.HasPrefix(id, "#") {
+		return c.node.SendGroup(id, text)
+	}
 	return c.node.QueueMessage(id, text)
 }
 
@@ -377,7 +437,7 @@ func (c *cli) Command(line string, _ tui.Console) (bool, error) {
 	return c.run(cmd, rest)
 }
 
-var marks = map[core.MessageState]string{core.StateDelivered: "delivered", core.StatePending: "queued", core.StateFailed: "failed", core.StateSent: "unconfirmed"}
+var marks = map[core.MessageState]string{core.StateDelivered: "delivered", core.StatePending: "queued", core.StateFailed: "failed", core.StateSent: "unconfirmed", core.StateMailbox: "in mailbox"}
 
 // RunCLI returns the process exit code.
 func RunCLI(opts options) int {
@@ -480,6 +540,7 @@ func RunCLI(opts options) int {
 		DBPath:   dbPath,
 		ProxyURL: opts.proxy,
 		Port:     opts.port,
+		Version:  version,
 		OnEvent:  c.onEvent,
 		Auth:     c.auth,
 	}, password)
@@ -604,16 +665,44 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 	node := c.node
 	args := strings.Fields(rest)
 	// Inside a chat the contact may be left out.
-	if current := c.con.Current(); current != "" {
+	current := c.con.Current()
+	if strings.HasPrefix(current, "#") {
+		if err := checkGroupChat(cmd, args); err != nil {
+			return false, err
+		}
+	} else if current != "" {
 		switch {
 		case cmd == "/add" && len(args) == 1:
 			args = append(args, current)
-		case (cmd == "/whois" || cmd == "/block" || cmd == "/unblock") && len(args) == 0:
+		case cmd == "/delete" && len(args) == 1, cmd == "/timer" && len(args) <= 1 && isTimerArg(args),
+			cmd == "/safety" && (len(args) == 0 || len(args) == 1 && isSafetyArg(args[0])):
+			args = append([]string{current}, args...)
+		case (cmd == "/whois" || cmd == "/block" || cmd == "/unblock" || cmd == "/clear") && len(args) == 0:
 			args = []string{current}
 		}
 	}
 
+	if cmd == "/sendfile" && c.con.Current() != "" && !c.isContact(args) {
+		args, rest = append([]string{current}, args...), current+" "+rest
+	}
+
 	switch cmd {
+	case "/group":
+		return false, c.group(rest)
+
+	case "/sendfile":
+		who, path := cut(rest)
+		if who == "" || path == "" {
+			return false, usage("/sendfile <contact> <path>")
+		}
+		if err := node.SendFile(who, unquote(path)); err != nil {
+			return false, err
+		}
+		c.println("[INFO] Sending; keep Gramium running")
+
+	case "/mailbox":
+		return false, c.mailbox(args)
+
 	case "/help":
 		c.println(helpText)
 
@@ -666,9 +755,17 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 		if len(addrs) == 0 {
 			c.println("[INFO] No addresses yet (behind a proxy a relay address may take a minute)")
 		}
-		for _, a := range addrs {
-			c.println(" ", a)
+		for i, a := range addrs {
+			c.printf("  %d. %s\n", i+1, a)
 		}
+		for i, a := range addrs {
+			if !loopback(a) {
+				c.printAddrQR(i+1, a)
+			}
+		}
+
+	case "/qr":
+		return false, c.qrCommand(rest)
 
 	case "/ping":
 		if len(args) != 1 {
@@ -689,6 +786,9 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 
 	case "/lan", "/pex":
 		return false, c.discoveryCommand(cmd, args)
+
+	case "/search", "/delete", "/clear", "/timer", "/safety", "/bell":
+		return false, c.historyCommand(cmd, rest, args)
 
 	case "/bootstrap":
 		sub, addr := cut(rest)
@@ -716,6 +816,7 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 			}
 			for i, p := range peers {
 				c.printf("  %d. %s\n", i+1, p)
+				c.printAddrQR(i+1, p)
 			}
 		case sub == "add" && addr != "":
 			if err := node.AddBootstrapPeer(addr); err != nil {
@@ -789,7 +890,10 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 		if err != nil {
 			return false, err
 		}
-		c.printf("[NAME] %s\n[ID] gramium:%s\n", clean(k.Label()), k.PeerID)
+		c.printf("[NAME] %s\n", clean(k.Label()))
+		if k.PeerID != "" {
+			c.printIDForms("ID", k.PeerID)
+		}
 		c.printf("Claims to be: %s %s\n", clean(k.Username), clean(k.DisplayName))
 		c.printf("[BIO] %s\n[STATUS] %s\n[CLIENT] %s %s %s\n",
 			clean(k.Bio), clean(k.Status), clean(k.ClientName), clean(k.ClientVersion), clean(k.ClientOS))
@@ -842,7 +946,14 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 		//TOX DISABLED!!!
 		to, message := cut(rest)
 		if to == "" || message == "" {
-			return false, usage("/send <name|id> <message>")
+			return false, usage("/send <name|id|#group> <message>")
+		}
+		if strings.HasPrefix(to, "#") {
+			if err := node.SendGroup(to, unquote(message)); err != nil {
+				return false, err
+			}
+			c.println("[OK] Queued for the group")
+			return false, nil
 		}
 		res, err := node.SendMessage(to, []byte(unquote(message)), "gramium")
 		if err != nil {
@@ -851,6 +962,8 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 		switch res.Message.State {
 		case core.StateDelivered:
 			c.println("[OK] Delivered")
+		case core.StateMailbox:
+			c.println("[OK] The peer is offline; left in the mailbox")
 		case core.StateSent:
 			c.println("[OK] Sent (old client, delivery not confirmed)")
 		default:
@@ -862,6 +975,9 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 		}
 
 	case "/history":
+		if current := c.con.Current(); strings.HasPrefix(current, "#") && len(args) == 0 {
+			args = []string{current}
+		}
 		if len(args) < 1 || len(args) > 2 {
 			return false, usage("/history <name|id> [n]")
 		}
@@ -871,7 +987,11 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 				return false, usage("/history <name|id> [n]")
 			}
 		}
-		messages, err := node.History(args[0], limit)
+		history := node.History
+		if strings.HasPrefix(args[0], "#") {
+			history = node.GroupHistory
+		}
+		messages, err := history(args[0], limit)
 		if err != nil {
 			return false, err
 		}
@@ -883,7 +1003,12 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 			if m.Outgoing {
 				direction = "→"
 			}
-			c.printf("  %s [%s] %s%s\n", direction, m.Time.Format("2006-01-02 15:04"), clean(m.Text), suffix(m))
+			text := clean(m.Text)
+			id := strconv.FormatInt(m.ID, 10)
+			if m.Group != "" {
+				id, text = m.Ref, clean(m.Sender)+": "+text
+			}
+			c.printf("  %s #%s [%s] %s%s\n", direction, id, m.Time.Format("2006-01-02 15:04"), text, suffix(m))
 		}
 
 	case "/verify":
@@ -1050,6 +1175,7 @@ func (c *cli) sharedKey(args []string) error {
 		}
 		c.println("[OK] Give this code to the contact in person, NOT through any chat:")
 		c.println("    ", code)
+		c.printQR(code)
 		c.println("[INFO] They run: /key <your name> set <code>. Messages fail until they do.")
 	case len(args) == 3 && args[1] == "set":
 		if err := node.SetSharedKey(args[0], args[2]); err != nil {
@@ -1102,9 +1228,25 @@ func (c *cli) header(rest string) error {
 
 // printID shows the own ID and the same text as a QR code.
 func (c *cli) printID() {
-	id := c.node.GetIDs()["gramium"]
-	c.con.Print(tui.Good, "Your ID: "+id)
-	code, err := qr.Encode(id)
+	c.printIDForms("Your ID", c.node.PeerID.String())
+}
+
+// printIDForms shows both written forms of a peer ID (52 and 43 characters), each with its QR code.
+func (c *cli) printIDForms(label, id string) {
+	plain, packed, err := core.IDForms(id)
+	if err != nil {
+		c.println("[WARNING] Bad ID:", err)
+		return
+	}
+	for _, form := range []string{plain, packed} {
+		c.con.Print(tui.Good, label+": "+form)
+		c.printQR(form)
+	}
+}
+
+// printQR shows text as a QR code in the console of this user only.
+func (c *cli) printQR(text string) {
+	code, err := qr.Encode(text)
 	if err != nil {
 		c.println("[WARNING] No QR code:", err)
 		return

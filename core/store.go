@@ -28,10 +28,12 @@ var ErrContactNotFound = errors.New("contact not found")
 type MessageState int
 
 const (
-	StatePending   MessageState = 0 // queued, will be retried
-	StateDelivered MessageState = 1 // acknowledged by the peer, or received from it
-	StateFailed    MessageState = 2 // gave up
-	StateSent      MessageState = 3 // written to a 1.0.0 peer, which cannot acknowledge
+	StatePending   MessageState = 0  // queued, will be retried
+	StateDelivered MessageState = 1  // acknowledged by the peer, or received from it
+	StateFailed    MessageState = 2  // gave up
+	StateSent      MessageState = 3  // written to a 1.0.0 peer, which cannot acknowledge
+	StateMailbox   MessageState = 4  // left in the recipient's mailbox
+	stateDraft     MessageState = -1 // being queued
 )
 
 type Message struct {
@@ -41,6 +43,9 @@ type Message struct {
 	Text      string // untrusted when incoming: sanitize before display
 	Time      time.Time
 	State     MessageState
+	Group     string // group ID; empty for a direct message
+	Sender    string // label of the author in a group history
+	Ref       string // short ID of a group message
 }
 
 // Contact separates Name, chosen by the local user, from Username, claimed by the peer.
@@ -157,6 +162,21 @@ func migrate(db *sql.DB) error {
 	// Added without a schema bump: rerunning the name migration on a version 2 database is unsafe.
 	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)"); err != nil {
 		return err
+	}
+	for _, table := range []string{
+		"message_ttl (message_id INTEGER PRIMARY KEY, expires_at INTEGER NOT NULL)",
+		"contact_timers (contact_id INTEGER PRIMARY KEY, seconds INTEGER NOT NULL)",
+		"verified (peer_id TEXT PRIMARY KEY)",
+		"group_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, gid TEXT NOT NULL, id TEXT NOT NULL, body BLOB NOT NULL, sig BLOB NOT NULL, UNIQUE (gid, id))",
+		"group_local (gid TEXT PRIMARY KEY, hidden INTEGER NOT NULL, leaving INTEGER NOT NULL)",
+		"group_invites (hash BLOB PRIMARY KEY, gid TEXT NOT NULL, expires INTEGER NOT NULL)",
+		"contact_mail (contact_id INTEGER PRIMARY KEY, seal_key BLOB NOT NULL, boxes TEXT NOT NULL)",
+		"mail_seen (peer TEXT NOT NULL, msg_id TEXT NOT NULL, received INTEGER NOT NULL, PRIMARY KEY (peer, msg_id))",
+		"mailbox (id INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, sender TEXT NOT NULL, blob BLOB NOT NULL, received INTEGER NOT NULL)",
+	} {
+		if _, err := db.Exec("CREATE TABLE IF NOT EXISTS " + table); err != nil {
+			return err
+		}
 	}
 	tx, err := db.Begin()
 	if err != nil {
@@ -331,11 +351,16 @@ func (n *Node) contactWhere(where string, arg any) (Contact, error) {
 
 // FindContact matches a peer ID, a local name or a Tox ID. Names claimed by peers never match.
 func (n *Node) FindContact(identifier string) (Contact, error) {
-	id := trimGramiumPrefix(identifier)
-	if id == "" {
+	name := strings.TrimPrefix(identifier, "gramium:")
+	if name == "" {
 		return Contact{}, ErrContactNotFound
 	}
+	// A packed ID looks like a name, so a name is looked up as typed.
 	for _, where := range []string{"peer_id = ?", "local_name = ? COLLATE NOCASE", "tox_id = ?"} {
+		id := name
+		if where == "peer_id = ?" {
+			id = trimGramiumPrefix(identifier)
+		}
 		c, err := n.contactWhere(where, id)
 		if !errors.Is(err, ErrContactNotFound) {
 			return c, err
@@ -369,7 +394,7 @@ func validateName(name string) error {
 		strings.HasPrefix(name, "gramium:") || strings.HasPrefix(name, "tox:") {
 		return errors.New("name must not contain spaces or start with /, gramium: or tox:")
 	}
-	if _, err := peer.Decode(name); err == nil {
+	if _, err := peer.Decode(trimGramiumPrefix(name)); err == nil {
 		return errors.New("name must not be a peer ID")
 	}
 	return nil
@@ -449,6 +474,21 @@ func (n *Node) RemoveContact(identifier string) error {
 	if _, err := tx.Exec("DELETE FROM contact_headers WHERE contact_id = ?", c.ID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec("DELETE FROM contact_timers WHERE contact_id = ?", c.ID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM verified WHERE peer_id = ?", c.PeerID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM message_ttl WHERE message_id NOT IN (SELECT id FROM messages)"); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM contact_mail WHERE contact_id = ?", c.ID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM mailbox WHERE recipient = ?", c.PeerID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec("DELETE FROM contacts WHERE id = ?", c.ID); err != nil {
 		return err
 	}
@@ -517,7 +557,10 @@ func (n *Node) updateContactMeta(contactID int64, m *PeerMeta) error {
 	if err != nil {
 		return err
 	}
-	return n.storeContactHeaders(contactID, m.Headers)
+	if err := n.storeContactHeaders(contactID, m.Headers); err != nil {
+		return err
+	}
+	return n.storeContactMail(contactID, m)
 }
 
 // ---- messages ----
@@ -580,8 +623,4 @@ func (n *Node) History(identifier string, limit int) ([]Message, error) {
 		out[i], out[j] = out[j], out[i]
 	}
 	return out, rows.Err()
-}
-
-func trimGramiumPrefix(id string) string {
-	return strings.TrimPrefix(id, "gramium:")
 }

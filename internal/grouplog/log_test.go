@@ -1,0 +1,258 @@
+package grouplog
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"net"
+	"slices"
+	"strconv"
+	"testing"
+)
+
+type user struct {
+	pub  []byte
+	priv ed25519.PrivateKey
+}
+
+func newUser(t testing.TB) user {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return user{pub, priv}
+}
+
+func (u user) sign(m []byte) ([]byte, error) { return ed25519.Sign(u.priv, m), nil }
+
+func do(t testing.TB, l *Log, u user, b Body) Event {
+	t.Helper()
+	e, err := l.Append(b, u.pub, u.sign)
+	if err != nil {
+		t.Fatal(b.Type, err)
+	}
+	return e
+}
+
+func denied(t *testing.T, l *Log, u user, b Body) {
+	t.Helper()
+	before := l.Len()
+	if _, err := l.Append(b, u.pub, u.sign); err == nil || l.Len() != before {
+		t.Fatal("accepted", b.Type)
+	}
+}
+
+func clone(t testing.TB, l *Log) *Log {
+	out := New()
+	for _, e := range l.Missing(nil) {
+		if _, err := out.Add(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out
+}
+
+func merge(t testing.TB, into, from *Log) {
+	for _, e := range from.Missing(nil) {
+		if _, err := into.Add(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func texts(l *Log) []string {
+	var out []string
+	for _, e := range l.Entries() {
+		if e.Type == Posted {
+			out = append(out, e.Text)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// group makes a log with an owner and members.
+func group(t testing.TB, owner user, members ...user) *Log {
+	l := New()
+	do(t, l, owner, Body{Type: Created, Name: "team"})
+	for _, m := range members {
+		do(t, l, owner, Body{Type: Joined, Subject: m.pub})
+	}
+	return l
+}
+
+func TestPermissions(t *testing.T) {
+	owner, admin, mod, bob, eve := newUser(t), newUser(t), newUser(t), newUser(t), newUser(t)
+	l := group(t, owner, admin, mod, bob)
+	do(t, l, owner, Body{Type: Ranked, Subject: admin.pub, Role: Admin})
+	do(t, l, owner, Body{Type: Ranked, Subject: mod.pub, Role: Moderator})
+	msg := do(t, l, bob, Body{Type: Posted, Text: "hello"})
+
+	denied(t, l, eve, Body{Type: Posted, Text: "outsider"})
+	denied(t, l, bob, Body{Type: Joined, Subject: eve.pub})
+	denied(t, l, bob, Body{Type: Ranked, Subject: bob.pub, Role: Admin})
+	denied(t, l, admin, Body{Type: Ranked, Subject: admin.pub, Role: Admin})
+	denied(t, l, admin, Body{Type: Kicked, Subject: owner.pub})
+	denied(t, l, mod, Body{Type: Kicked, Subject: bob.pub})
+	denied(t, l, mod, Body{Type: Edited, Target: msg.ID(), Text: "forged"})
+	denied(t, l, owner, Body{Type: Left})
+
+	do(t, l, bob, Body{Type: Edited, Target: msg.ID(), Text: "hello!"})
+	if got := texts(l); !slices.Equal(got, []string{"hello!"}) {
+		t.Fatal(got)
+	}
+	do(t, l, mod, Body{Type: Deleted, Target: msg.ID()})
+	if got := texts(l); len(got) != 0 {
+		t.Fatal(got)
+	}
+	do(t, l, admin, Body{Type: Renamed, Name: "crew"})
+	do(t, l, admin, Body{Type: Kicked, Subject: bob.pub})
+	denied(t, l, bob, Body{Type: Posted, Text: "still here"})
+	do(t, l, admin, Body{Type: Joined, Subject: bob.pub})
+	do(t, l, bob, Body{Type: Posted, Text: "back"})
+	if s := l.State(); s.Name != "crew" || s.Role(bob.pub) != Member || s.Role(admin.pub) != Admin || len(s.Members) != 4 {
+		t.Fatal(s)
+	}
+}
+
+// A removed member signs on top of old events, or acts before hearing of the removal.
+func TestRevocationBeatsConcurrentEvents(t *testing.T) {
+	owner, admin, bob, eve := newUser(t), newUser(t), newUser(t), newUser(t)
+	l := group(t, owner, admin, bob)
+	do(t, l, owner, Body{Type: Ranked, Subject: admin.pub, Role: Admin})
+	do(t, l, bob, Body{Type: Posted, Text: "before"})
+	old := clone(t, l)
+
+	do(t, l, owner, Body{Type: Kicked, Subject: bob.pub})
+	do(t, l, owner, Body{Type: Ranked, Subject: admin.pub, Role: Member})
+
+	backdated := clone(t, old)
+	do(t, backdated, bob, Body{Type: Posted, Text: "backdated"})
+	do(t, backdated, admin, Body{Type: Joined, Subject: eve.pub})
+	do(t, backdated, admin, Body{Type: Renamed, Name: "taken"})
+	do(t, backdated, eve, Body{Type: Posted, Text: "from eve"})
+
+	for _, pair := range [][2]*Log{{l, backdated}, {backdated, l}} {
+		x := clone(t, pair[0])
+		merge(t, x, pair[1])
+		if got := texts(x); !slices.Equal(got, []string{"before"}) {
+			t.Fatal(got)
+		}
+		s := x.State()
+		if s.Name != "team" || s.Role(bob.pub) != None || s.Role(eve.pub) != None || s.Role(admin.pub) != Member {
+			t.Fatal(s)
+		}
+	}
+}
+
+func TestForgery(t *testing.T) {
+	owner, bob, eve := newUser(t), newUser(t), newUser(t)
+	l := group(t, owner, bob)
+	e := do(t, l, bob, Body{Type: Posted, Text: "real"})
+
+	other := group(t, owner, bob)
+	if _, err := other.Add(e); err == nil {
+		t.Fatal("event moved to another group")
+	}
+	x := clone(t, l)
+	x.dropLast()
+	bad := Event{Body: slices.Clone(e.Body), Sig: slices.Clone(e.Sig)}
+	bad.Sig[0] ^= 1
+	if _, err := x.Add(bad); err == nil {
+		t.Fatal("bad signature accepted")
+	}
+	var b Body
+	if err := json.Unmarshal(e.Body, &b); err != nil {
+		t.Fatal(err)
+	}
+	b.Author = eve.pub
+	data, _ := json.Marshal(b)
+	if _, err := x.Add(Event{Body: data, Sig: ed25519.Sign(eve.priv, append([]byte(domain), data...))}); err == nil {
+		t.Fatal("outsider accepted")
+	}
+	if added, err := l.Add(e); added || err != nil {
+		t.Fatal("replay", added, err)
+	}
+}
+
+type replica struct {
+	t testing.TB
+	l *Log
+}
+
+func (r replica) Recent() []string              { return r.l.Recent(HaveLimit) }
+func (r replica) Missing(have []string) []Event { return r.l.Missing(have) }
+func (r replica) Add(events []Event) error {
+	for _, e := range events {
+		if _, err := r.l.Add(e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func session(t *testing.T, caller, server *Log) {
+	t.Helper()
+	a, b := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		defer b.Close()
+		req, err := ReadRequest(b)
+		if err == nil {
+			err = Serve(b, req, replica{t, server}, func() {})
+		}
+		done <- err
+	}()
+	err := Call(a, Request{Op: OpSync, Group: caller.ID()}, replica{t, caller}, func() {})
+	a.Close()
+	if serveErr := <-done; err != nil || serveErr != nil {
+		t.Fatal(err, serveErr)
+	}
+}
+
+func TestSync(t *testing.T) {
+	owner, bob := newUser(t), newUser(t)
+	a := group(t, owner, bob)
+	b := clone(t, a)
+	for i := range HaveLimit + 100 {
+		do(t, a, owner, Body{Type: Posted, Text: "a" + strconv.Itoa(i)})
+	}
+	do(t, b, bob, Body{Type: Posted, Text: "from bob"})
+	session(t, b, a)
+	if a.Len() != b.Len() || !slices.Equal(texts(a), texts(b)) {
+		t.Fatal(a.Len(), b.Len())
+	}
+	// A newcomer gets the whole history.
+	fresh := New()
+	session(t, fresh, a)
+	if fresh.Len() != a.Len() || fresh.ID() != a.ID() {
+		t.Fatal(fresh.Len())
+	}
+}
+
+func TestRemovalShowsNothingLater(t *testing.T) {
+	owner, bob := newUser(t), newUser(t)
+	l := group(t, owner, bob)
+	do(t, l, owner, Body{Type: Kicked, Subject: bob.pub})
+	do(t, l, owner, Body{Type: Posted, Text: "secret"})
+	x := New()
+	for _, e := range l.Removal(bob.pub) {
+		if _, err := x.Add(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if x.State().Role(bob.pub) != None || len(texts(x)) != 0 {
+		t.Fatal(x.State(), texts(x))
+	}
+}
+
+func FuzzAdd(f *testing.F) {
+	owner := newUser(f)
+	l := group(f, owner)
+	f.Add(do(f, l, owner, Body{Type: Posted, Text: "x"}).Body)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		x := clone(t, l)
+		x.Add(Event{Body: data, Sig: ed25519.Sign(owner.priv, append([]byte(domain), data...))})
+		x.Entries()
+	})
+}
