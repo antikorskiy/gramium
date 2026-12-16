@@ -43,9 +43,19 @@ func TestFileTransfer(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "file", func() bool {
-		got, err := os.ReadFile(filepath.Join(bob.FilesDir(), "report.bin"))
-		return err == nil && bytes.Equal(got, data)
+		return len(bob.ReceivedFiles()) == 1
 	})
+	stored, err := os.ReadFile(filepath.Join(bob.FilesDir(), "report.bin.gfe"))
+	if err != nil || bytes.Contains(stored, data[:1000]) {
+		t.Fatal("file not stored encrypted", err)
+	}
+	opened, err := bob.OpenFile("report.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(opened); err != nil || !bytes.Equal(got, data) {
+		t.Fatal("decrypted copy differs", err)
+	}
 }
 
 func TestGroup(t *testing.T) {
@@ -79,7 +89,7 @@ func TestGroup(t *testing.T) {
 	eventually(t, "bob gets it", has(bob, "before carol"))
 
 	// Carol is nobody's contact and joins by link; she sees the history.
-	link, err := alice.GroupInvite("team")
+	link, err := alice.GroupInvite("team", "")
 	if err != nil {
 		t.Fatal(err)
 	}

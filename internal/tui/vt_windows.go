@@ -30,7 +30,15 @@ func EnableVT() (restore func(), err error) {
 	if err := add(os.Stdout, 0x0001|0x0004); err != nil { // processed output, VT processing
 		return restore, err
 	}
-	// Input VT mode is set by raw mode; ignore failure when stdin is redirected.
-	_ = add(os.Stdin, 0x0200)
+	// Input VT mode (which also reports the mouse as escape sequences), mouse input,
+	// and no quick-edit, which would swallow clicks. Raw mode keeps these bits.
+	if h := syscall.Handle(os.Stdin.Fd()); h != 0 {
+		var old uint32
+		if syscall.GetConsoleMode(h, &old) == nil {
+			if r, _, _ := setConsoleMode.Call(uintptr(h), uintptr((old|0x0200|0x0010|0x0080)&^0x0040)); r != 0 {
+				restores = append(restores, func() { setConsoleMode.Call(uintptr(h), uintptr(old)) })
+			}
+		}
+	}
 	return restore, nil
 }

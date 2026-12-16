@@ -27,14 +27,17 @@ type Request struct {
 	Group string   `json:"group"`
 	Token []byte   `json:"token,omitempty"` // invitation, for join
 	Have  []string `json:"have,omitempty"`
+	// Buckets summarises the caller's events; see Log.Buckets.
+	Buckets []byte `json:"buckets,omitempty"`
 }
 
 type batch struct {
-	Events []Event  `json:"events,omitempty"`
-	More   bool     `json:"more,omitempty"`
-	Have   []string `json:"have,omitempty"`
-	Closed bool     `json:"closed,omitempty"` // nothing is accepted from the caller
-	Error  string   `json:"error,omitempty"`
+	Events  []Event  `json:"events,omitempty"`
+	More    bool     `json:"more,omitempty"`
+	Have    []string `json:"have,omitempty"`
+	Buckets []byte   `json:"buckets,omitempty"`
+	Closed  bool     `json:"closed,omitempty"` // nothing is accepted from the caller
+	Error   string   `json:"error,omitempty"`
 }
 
 func write(w io.Writer, v any) error {
@@ -125,13 +128,14 @@ func printable(s string) string {
 // Replica is one side's copy. The methods must be safe to call during a session.
 type Replica interface {
 	Recent() []string
-	Missing(have []string) []Event
+	Buckets() []byte
+	Missing(have []string, buckets []byte) []Event
 	Add(events []Event) error
 }
 
 // Call runs a session as the caller. tick is called before each frame, to extend deadlines.
 func Call(rw io.ReadWriter, req Request, r Replica, tick func()) error {
-	req.Have = r.Recent()
+	req.Have, req.Buckets = r.Recent(), r.Buckets()
 	tick()
 	if err := write(rw, req); err != nil {
 		return err
@@ -140,7 +144,7 @@ func Call(rw io.ReadWriter, req Request, r Replica, tick func()) error {
 	if err != nil || last.Closed {
 		return err
 	}
-	if err := send(rw, r.Missing(last.Have), batch{}, tick); err != nil {
+	if err := send(rw, r.Missing(last.Have, last.Buckets), batch{}, tick); err != nil {
 		return err
 	}
 	_, err = receive(rw, func([]Event) error { return errors.New("unexpected events") }, tick)
@@ -151,7 +155,7 @@ func Call(rw io.ReadWriter, req Request, r Replica, tick func()) error {
 func ReadRequest(r io.Reader) (Request, error) {
 	var req Request
 	err := read(r, &req)
-	if err == nil && (len(req.Have) > HaveLimit || len(req.Group) > 64 || len(req.Token) > 64) {
+	if err == nil && (len(req.Have) > HaveLimit || len(req.Group) > 64 || len(req.Token) > 64 || len(req.Buckets) != 0 && len(req.Buckets) != 256*36) {
 		err = errors.New("malformed request")
 	}
 	return req, err
@@ -159,7 +163,7 @@ func ReadRequest(r io.Reader) (Request, error) {
 
 // Serve answers a caller that may read and write the group.
 func Serve(rw io.ReadWriter, req Request, r Replica, tick func()) error {
-	if err := send(rw, r.Missing(req.Have), batch{Have: r.Recent()}, tick); err != nil {
+	if err := send(rw, r.Missing(req.Have, req.Buckets), batch{Have: r.Recent(), Buckets: r.Buckets()}, tick); err != nil {
 		return err
 	}
 	if _, err := receive(rw, r.Add, tick); err != nil {

@@ -281,3 +281,116 @@ func TestCommandsNeverBecomeMessages(t *testing.T) {
 		t.Fatal("sent while a command was going to ask")
 	}
 }
+
+func TestTabCompletion(t *testing.T) {
+	a := New(&fake{}, false)
+	a.Commands = []string{"/send", "/sendfile", "/status"}
+	a.contacts = []Contact{{ID: "p1", Name: "bob"}, {ID: "#g", Name: "team", Group: true}, {ID: "p2", Name: "bobby"}}
+	a.input, a.cursor = []rune("/sta"), 4
+	a.complete()
+	if string(a.input) != "/status " {
+		t.Fatal(string(a.input))
+	}
+	a.input, a.cursor = []rune("/send"), 5
+	a.complete()
+	if string(a.input) != "/send" { // two candidates, no common extension
+		t.Fatal(string(a.input))
+	}
+	a.input, a.cursor = []rune("/send bo"), 8
+	a.complete()
+	if string(a.input) != "/send bob" {
+		t.Fatal(string(a.input))
+	}
+	a.input, a.cursor = []rune("/send #te"), 9
+	a.complete()
+	if string(a.input) != "/send #team " {
+		t.Fatal(string(a.input))
+	}
+}
+
+func TestMouse(t *testing.T) {
+	keys, _ := parseKeys([]byte("\x1b[<64;10;5M\x1b[<0;3;4M\x1b[<0;3;4m\x1b[<35;1000;999M"))
+	if len(keys) != 4 || keys[0].btn != 64 || keys[1].x != 3 || keys[1].y != 4 || !keys[1].press || keys[2].press || keys[3].x != 1000 {
+		t.Fatalf("%+v", keys)
+	}
+	if bad, _ := parseKeys([]byte("\x1b[<1;2M")); len(bad) != 0 {
+		t.Fatal(bad)
+	}
+	a := New(&fake{}, false)
+	a.contacts = []Contact{{ID: "p1", Name: "bob"}, {ID: "p2", Name: "carol"}}
+	a.render(100, 30)
+	// Rows: 2 console, 3 metrics, 4 bob, 5 carol.
+	a.mouseEvent(key{code: keyMouse, btn: 0, x: 3, y: 5, press: true})
+	if a.current != "p2" {
+		t.Fatal(a.current)
+	}
+	a.mouseEvent(key{code: keyMouse, btn: 0, x: 3, y: 2, press: true})
+	if a.current != "" {
+		t.Fatal(a.current)
+	}
+	a.mouseEvent(key{code: keyMouse, btn: 64 | 4, x: 40, y: 10}) // wheel with shift
+	if a.scroll != 3 {
+		t.Fatal(a.scroll)
+	}
+	a.input, a.cursor = []rune("hello"), 5
+	a.render(100, 30)
+	a.mouseEvent(key{code: keyMouse, btn: 0, x: 2 + a.labelW + 1, y: 30, press: true})
+	if a.cursor != 2 {
+		t.Fatal(a.cursor)
+	}
+	a.input, a.cursor = []rune("one two"), 7
+	a.handle(key{code: keyWordLeft})
+	if a.cursor != 4 {
+		t.Fatal(a.cursor)
+	}
+}
+
+func TestKeyboardControl(t *testing.T) {
+	a := New(&fake{}, false)
+	a.contacts = []Contact{{ID: "p1", Name: "bob"}, {ID: "p2", Name: "carol"}}
+	a.history = []string{"/status", "/list"}
+	a.histPos = 2
+	press(a, "\x1b[1;3A") // Alt+Up
+	if string(a.input) != "/list" {
+		t.Fatal(string(a.input))
+	}
+	press(a, "\x1b[A") // browsing continues
+	if string(a.input) != "/status" {
+		t.Fatal(string(a.input))
+	}
+	a.input, a.cursor, a.histPos = nil, 0, 2
+	press(a, "\x1b3")
+	if a.current != "p1" { // console, metrics, bob
+		t.Fatal(a.current)
+	}
+	a.unread["p2"] = 2
+	press(a, "\x1bn")
+	if a.current != "p2" {
+		t.Fatal(a.current)
+	}
+	press(a, "one two three\v") // Ctrl+K at the end changes nothing
+	a.cursor = 4
+	press(a, "\x0b")
+	if string(a.input) != "one " {
+		t.Fatal(string(a.input))
+	}
+}
+
+func TestReadLineEditing(t *testing.T) {
+	var out strings.Builder
+	// Cyrillic: Backspace removes one letter, not one byte.
+	got, err := ReadLine(strings.NewReader("п\u0430роль\x7f\x7f\x7fX\r"), &out, "> ", true, 80)
+	if err != nil || got != "парX" {
+		t.Fatalf("%q %v", got, err)
+	}
+	got, err = ReadLine(strings.NewReader("abc\x1b[D\x1b[3~d\r"), &out, "> ", false, 80)
+	if err != nil || got != "abd" {
+		t.Fatalf("%q %v", got, err)
+	}
+	if _, err := ReadLine(strings.NewReader("ab\x03"), &out, "> ", false, 80); err != ErrCancelled {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "пар") {
+		t.Fatal("secret printed")
+	}
+}

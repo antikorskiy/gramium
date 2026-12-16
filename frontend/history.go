@@ -122,6 +122,19 @@ func (c *cli) historyCommand(cmd, rest string, args []string) error {
 			c.println("[INFO] Compare it in person or in a call, then: /safety verified")
 		}
 
+	case "/mouse":
+		if len(args) == 1 && (args[0] == "on" || args[0] == "off") {
+			if err := node.SetUIMouse(args[0] == "on"); err != nil {
+				return err
+			}
+			if app := c.app.Load(); app != nil {
+				app.SetMouse(args[0] == "on")
+			}
+		} else if len(args) != 0 {
+			return usage("/mouse [on|off]")
+		}
+		c.println("[INFO] Mouse:", yes(node.UIMouse()), "(off lets the terminal select text; with it on, hold Shift to select)")
+
 	case "/bell":
 		if len(args) == 1 && (args[0] == "on" || args[0] == "off") {
 			if err := node.SetBell(args[0] == "on"); err != nil {

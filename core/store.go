@@ -170,6 +170,7 @@ func migrate(db *sql.DB) error {
 		"group_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, gid TEXT NOT NULL, id TEXT NOT NULL, body BLOB NOT NULL, sig BLOB NOT NULL, UNIQUE (gid, id))",
 		"group_local (gid TEXT PRIMARY KEY, hidden INTEGER NOT NULL, leaving INTEGER NOT NULL)",
 		"group_invites (hash BLOB PRIMARY KEY, gid TEXT NOT NULL, expires INTEGER NOT NULL)",
+		"group_invite_keys (hash BLOB PRIMARY KEY, key BLOB NOT NULL)",
 		"contact_mail (contact_id INTEGER PRIMARY KEY, seal_key BLOB NOT NULL, boxes TEXT NOT NULL)",
 		"mail_seen (peer TEXT NOT NULL, msg_id TEXT NOT NULL, received INTEGER NOT NULL, PRIMARY KEY (peer, msg_id))",
 		"mailbox (id INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, sender TEXT NOT NULL, blob BLOB NOT NULL, received INTEGER NOT NULL)",

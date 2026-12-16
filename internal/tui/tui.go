@@ -4,10 +4,13 @@ package tui
 import (
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+
+	"gramium/internal/sound"
 )
 
 // Style colours a line of console output.
@@ -106,6 +109,18 @@ type App struct {
 	history  []string
 	histPos  int
 	scroll   int
+	wantMore bool // scrolled to the top: load older messages
+
+	// Layout of the last frame, for mouse clicks.
+	w, h       int
+	side       int // sidebar width, 0 if hidden
+	sideFirst  int // first sidebar entry shown
+	labelW     int // width of the prompt label
+	inputStart int // first input rune shown
+	mouse      bool
+
+	// Commands are completed with Tab at the start of a line starting with /.
+	Commands []string
 	prompts  []*prompt
 	pasting  bool
 	busy     bool
@@ -127,7 +142,22 @@ func New(backend Backend, color bool) *App {
 		redraw:  make(chan struct{}, 1),
 		refresh: make(chan struct{}, 1),
 		done:    make(chan struct{}),
+		mouse:   true,
 	}
+}
+
+// SetMouse turns mouse reporting on or off. Off lets the terminal select text.
+func (a *App) SetMouse(on bool) {
+	a.mu.Lock()
+	a.mouse = on
+	a.mu.Unlock()
+	signal(a.redraw)
+}
+
+func (a *App) wantMouse() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.mouse
 }
 
 func signal(c chan struct{}) {
@@ -235,7 +265,7 @@ func (a *App) Incoming(id string, isNew bool) {
 	signal(a.refresh)
 }
 
-// Ring sounds the terminal bell, for a new message.
+// Ring plays the notification sound, for a new message.
 func (a *App) Ring() {
 	a.mu.Lock()
 	a.ring = true
@@ -297,7 +327,8 @@ func (a *App) load() {
 func (a *App) Run(in io.Reader, out io.Writer, size func() (int, int, error)) error {
 	// Alternate screen and bracketed paste; both are undone on return.
 	io.WriteString(out, "\x1b[?1049h\x1b[?2004h\x1b[?1007h")
-	defer io.WriteString(out, "\x1b[0m\x1b[?2004l\x1b[?1007l\x1b[?1049l\x1b[?25h")
+	defer io.WriteString(out, "\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1007l\x1b[?1049l\x1b[?25h")
+	mouseOn := false
 	defer a.Close()
 
 	chunks := make(chan []byte)
@@ -342,7 +373,17 @@ func (a *App) Run(in io.Reader, out io.Writer, size func() (int, int, error)) er
 			w, h = nw, nh
 		}
 		if a.takeRing() {
-			io.WriteString(out, "\a")
+			if !sound.Play() {
+				io.WriteString(out, "\a") // no player: the terminal's own bell
+			}
+		}
+		if want := a.wantMouse(); want != mouseOn {
+			mouseOn = want
+			if want { // button and wheel reports, SGR coordinates
+				io.WriteString(out, "\x1b[?1000h\x1b[?1006h")
+			} else {
+				io.WriteString(out, "\x1b[?1006l\x1b[?1000l")
+			}
 		}
 		if w > 0 {
 			io.WriteString(out, a.render(w, h))
@@ -380,6 +421,11 @@ func (a *App) Run(in io.Reader, out io.Writer, size func() (int, int, error)) er
 func (a *App) handle(k key) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.dispatch(k)
+}
+
+// dispatch is handle with the lock held.
+func (a *App) dispatch(k key) bool {
 	var asking *prompt
 	if len(a.prompts) > 0 {
 		asking = a.prompts[0]
@@ -411,8 +457,14 @@ func (a *App) handle(k key) bool {
 	case keyRight:
 		a.cursor = min(a.cursor+1, len(a.input))
 	case keyHome:
+		if len(a.input) == 0 && asking == nil {
+			return a.dispatch(key{code: keyTop})
+		}
 		a.cursor = 0
 	case keyEnd:
+		if len(a.input) == 0 && asking == nil {
+			return a.dispatch(key{code: keyBottom})
+		}
 		a.cursor = len(a.input)
 	case keyClearLine:
 		a.input, a.cursor = nil, 0
@@ -426,10 +478,44 @@ func (a *App) handle(k key) bool {
 		}
 		a.input = append(a.input[:i], a.input[a.cursor:]...)
 		a.cursor = i
-	case keyUp:
-		a.scrollBy(1)
-	case keyDown:
-		a.scrollBy(-1)
+	case keyUp, keyDown:
+		// While browsing earlier commands the arrows keep browsing; otherwise they scroll.
+		if asking == nil && a.histPos < len(a.history) {
+			return a.dispatch(key{code: map[keyCode]keyCode{keyUp: keyHistoryBack, keyDown: keyHistoryForward}[k.code]})
+		}
+		a.scrollBy(map[keyCode]int{keyUp: 1, keyDown: -1}[k.code])
+	case keyKillEnd:
+		a.input = a.input[:a.cursor]
+	case keyHelp:
+		if asking == nil && !a.busy {
+			a.input, a.cursor = []rune("/help"), 5
+			a.submit()
+		}
+	case keyTop, keyBottom:
+		if a.current != metricsView {
+			a.scroll = 0
+			if k.code == keyTop {
+				a.scroll = 1 << 30 // the renderer limits it
+			}
+		}
+	case keyPrevChat:
+		a.cycle(-1)
+	case keyNextChat:
+		a.cycle(1)
+	case keyJump:
+		// Alt+1 is the console, Alt+2 the metrics, then the chats.
+		if ids := a.chatIDs(); int(k.r-'1') < len(ids) {
+			a.open(ids[k.r-'1'])
+		}
+	case keyUnread:
+		ids := a.chatIDs()
+		at := slices.Index(ids, a.current)
+		for i := 1; i <= len(ids); i++ {
+			if id := ids[(at+i)%len(ids)]; a.unread[id] > 0 {
+				a.open(id)
+				break
+			}
+		}
 	case keyHistoryBack, keyHistoryForward:
 		if asking != nil || len(a.history) == 0 {
 			return false
@@ -448,8 +534,28 @@ func (a *App) handle(k key) bool {
 		a.scrollBy(10)
 	case keyPageDown:
 		a.scrollBy(-10)
+	case keyMouse:
+		a.mouseEvent(k)
+	case keyWordLeft:
+		for a.cursor > 0 && a.input[a.cursor-1] == ' ' {
+			a.cursor--
+		}
+		for a.cursor > 0 && a.input[a.cursor-1] != ' ' {
+			a.cursor--
+		}
+	case keyWordRight:
+		for a.cursor < len(a.input) && a.input[a.cursor] == ' ' {
+			a.cursor++
+		}
+		for a.cursor < len(a.input) && a.input[a.cursor] != ' ' {
+			a.cursor++
+		}
 	case keyTab:
-		a.cycle(1)
+		if asking == nil && len(a.input) > 0 && a.input[0] == '/' {
+			a.complete()
+		} else {
+			a.cycle(1)
+		}
 	case keyBackTab:
 		a.cycle(-1)
 	case keyEsc:
@@ -476,6 +582,76 @@ func (a *App) scrollBy(lines int) {
 		lines = -lines
 	}
 	a.scroll = max(a.scroll+lines, 0)
+	a.wantMore = lines > 0 && a.current != "" && a.current != metricsView
+}
+
+// mouseEvent: the wheel scrolls, a left click chooses a chat, the "lines below" hint
+// or a place in the input line.
+func (a *App) mouseEvent(k key) {
+	switch b := k.btn &^ 28; { // without the shift, alt and ctrl bits
+	case b == 64:
+		a.scrollBy(3)
+	case b == 65:
+		a.scrollBy(-3)
+	case b == 0 && k.press && a.w > 0:
+		switch {
+		case k.y >= 2 && k.y <= a.h-2 && a.side > 0 && k.x <= a.side:
+			if entries := a.sideEntries(); a.sideFirst+k.y-2 < len(entries) {
+				a.open(entries[a.sideFirst+k.y-2].ID)
+			}
+		case k.y == a.h-1 && a.scroll > 0:
+			a.scroll = 0
+		case k.y == a.h && len(a.prompts) == 0 || k.y == a.h:
+			target, at := k.x-1-a.labelW, 0
+			i := a.inputStart
+			for ; i < len(a.input) && at+width(string(a.input[i])) <= target; i++ {
+				at += width(string(a.input[i]))
+			}
+			a.cursor = min(max(i, 0), len(a.input))
+		}
+	}
+}
+
+// complete finishes the word before the cursor: a command, or a contact or group.
+func (a *App) complete() {
+	start := a.cursor
+	for start > 0 && a.input[start-1] != ' ' {
+		start--
+	}
+	prefix := strings.ToLower(string(a.input[start:a.cursor]))
+	var found []string
+	if start == 0 {
+		for _, c := range a.Commands {
+			found = append(found, c)
+		}
+	} else {
+		for _, c := range a.contacts {
+			if c.Group {
+				found = append(found, "#"+c.Name)
+			} else if c.Name != "" && !c.Unknown {
+				found = append(found, c.Name)
+			}
+		}
+	}
+	found = slices.DeleteFunc(found, func(s string) bool { return !strings.HasPrefix(strings.ToLower(s), prefix) })
+	slices.Sort(found)
+	if len(found) == 0 {
+		return
+	}
+	common := found[0]
+	for _, s := range found[1:] {
+		for !strings.HasPrefix(strings.ToLower(s), strings.ToLower(common)) {
+			common = common[:len(common)-1]
+		}
+	}
+	text := common
+	if len(found) == 1 {
+		text += " "
+	} else {
+		a.addLines(a.current, Dim, strings.Join(found, "  "))
+	}
+	a.input = append(append(append([]rune(nil), a.input[:start]...), []rune(text)...), a.input[a.cursor:]...)
+	a.cursor = start + len([]rune(text))
 }
 
 func (a *App) insert(r rune) {
@@ -499,11 +675,16 @@ func (a *App) open(id string) {
 	signal(a.refresh)
 }
 
-func (a *App) cycle(step int) {
+func (a *App) chatIDs() []string {
 	ids := []string{"", metricsView}
 	for _, c := range a.contacts {
 		ids = append(ids, c.ID)
 	}
+	return ids
+}
+
+func (a *App) cycle(step int) {
+	ids := a.chatIDs()
 	at := 0
 	for i, id := range ids {
 		if id == a.current {

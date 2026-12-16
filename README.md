@@ -120,6 +120,16 @@ The proxy is stored in the encrypted database and used from the first connection
 
 ## ⌨️ Commands
 
+Mouse and keyboard both work: click a chat in the sidebar, scroll with the wheel, click in the input line to place the cursor,
+click the "lines below" hint to jump to the newest message. Ctrl+←/→ move by word. `/mouse off` gives text selection back to the terminal
+(with the mouse on, hold Shift while dragging to select). On old Windows consoles the mouse may not work; the keyboard always does.
+
+Keyboard only is enough: Tab/Shift+Tab or Ctrl+↑/↓ switch chats, Alt+1..9 jump to a chat, Alt+N to the next unread one,
+Alt+↑/↓ (or Ctrl+P/N) browse earlier commands, then ↑/↓ continue; PgUp/PgDn/↑/↓ scroll, Home/End on an empty line jump to the oldest/newest,
+F1 shows help, Ctrl+K/U/W delete to end/start/word, Ctrl+←/→ or Alt+B/F move by word. The login prompts use the same editing keys.
+
+Tab completes commands (after `/`), contact names and `#groups`. Scrolling to the top of a chat loads older messages.
+
 A peer ID has two forms, both accepted everywhere: the usual one (52 characters) and a packed one (43 characters, the public key in base64url).
 Invitations are `gramium:group/<binary data in base64url>`.
 
@@ -148,7 +158,8 @@ In a chat, a line without `/` is sent as a message. A line starting with `/` is 
 | `/timer [off\|30s\|5m\|2h\|7d]` | Disappearing messages in a chat |
 | `/safety [verified\|unverify]` | Compare safety numbers |
 | `/qr [text\|addr <n>]` | QR code of your ID, any text or an address |
-| `/sendfile <name> <path>` | Send a file |
+| `/sendfile <name\|#group> <path>` | Send a file |
+| `/files [open <name>]` | Received files (stored encrypted) |
 | `/group create\|list\|invite\|join\|add\|remove\|role\|rename\|edit\|del\|info\|leave` | Group chats |
 | `/mailbox add\|remove\|serve\|list` | Offline delivery |
 | `/bell on\|off` | Sound for new messages |

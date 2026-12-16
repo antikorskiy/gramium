@@ -11,6 +11,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -142,6 +143,30 @@ type Log struct {
 	controls []int // node index of each control event
 	children []int // number of children of each node
 	cache    *view
+	buckets  [256]bucket
+}
+
+// bucket summarises the events whose ID starts with one byte: how many, and the XOR of
+// their IDs. Two replicas with equal buckets hold the same events there.
+type bucket struct {
+	n   uint32
+	xor [32]byte
+}
+
+func (l *Log) touch(id string, add bool) {
+	raw, err := hex.DecodeString(id)
+	if err != nil || len(raw) != 32 {
+		return
+	}
+	b := &l.buckets[raw[0]]
+	for i := range raw {
+		b.xor[i] ^= raw[i]
+	}
+	if add {
+		b.n++
+	} else {
+		b.n--
+	}
 }
 
 func New() *Log { return &Log{index: make(map[string]int)} }
@@ -198,7 +223,11 @@ func decode(e Event) (Body, error) {
 }
 
 // Add checks an event and appends it. It reports false for an event already known.
-func (l *Log) Add(e Event) (bool, error) {
+func (l *Log) Add(e Event) (bool, error) { return l.add(e, false) }
+
+// add appends an event. keep is for an event written on top of every head: it is
+// concurrent with nothing, so the computed view stays valid and is only extended.
+func (l *Log) add(e Event, keep bool) (bool, error) {
 	id := e.ID()
 	if l.Has(id) {
 		return false, nil
@@ -240,12 +269,17 @@ func (l *Log) Add(e Event) (bool, error) {
 		l.controls = append(l.controls, at)
 	}
 	l.index[id] = at
+	l.touch(id, true)
 	l.nodes = append(l.nodes, n)
 	l.children = append(l.children, 0)
 	for _, p := range n.parents {
 		l.children[p]++
 	}
-	l.cache = nil
+	if keep && n.control < 0 && l.cache != nil {
+		l.cache.valid = append(l.cache.valid, true)
+	} else {
+		l.cache = nil
+	}
 	return true, nil
 }
 
@@ -590,6 +624,16 @@ func (l *Log) Append(b Body, public []byte, sign func([]byte) ([]byte, error)) (
 	if e.Sig, err = sign(append([]byte(domain), data...)); err != nil {
 		return Event{}, err
 	}
+	if !isControl(b.Type) && len(l.nodes) > 0 {
+		// Cheap path, for the common case of a message.
+		if l.State().Role(public) == None {
+			return Event{}, errors.New("not permitted: your rights were revoked")
+		}
+		if _, err := l.add(e, true); err != nil {
+			return Event{}, err
+		}
+		return e, nil
+	}
 	// Refuse to write what would be void at once.
 	if _, err := l.Add(e); err != nil {
 		return Event{}, err
@@ -611,6 +655,7 @@ func (l *Log) dropLast() {
 		l.controls = l.controls[:n.control]
 	}
 	delete(l.index, n.id)
+	l.touch(n.id, false)
 	l.nodes, l.children, l.cache = l.nodes[:last], l.children[:last], nil
 }
 
@@ -635,6 +680,42 @@ func (l *Log) Missing(have []string) []Event {
 	var out []Event
 	for i, n := range l.nodes {
 		if !has[i] {
+			out = append(out, n.event)
+		}
+	}
+	return out
+}
+
+// Buckets summarises all events in 256 buckets, for finding what differs.
+func (l *Log) Buckets() []byte {
+	out := make([]byte, 0, 256*36)
+	for _, b := range l.buckets {
+		out = binary.BigEndian.AppendUint32(out, b.n)
+		out = append(out, b.xor[:]...)
+	}
+	return out
+}
+
+// MissingFor returns, parents first, what a peer may lack. If it named events we
+// know, that is everything outside their history. Otherwise (the replicas have drifted
+// further apart than the recent events reach) the buckets narrow it down to the
+// events in buckets that differ. Over-sending is harmless; the receiver drops duplicates.
+func (l *Log) MissingFor(have []string, buckets []byte) []Event {
+	var known []int
+	for _, id := range have {
+		if i, ok := l.index[id]; ok {
+			known = append(known, i)
+		}
+	}
+	if len(known) > 0 || len(buckets) != 256*36 {
+		return l.Missing(have)
+	}
+	mine := l.Buckets()
+	var out []Event
+	for _, n := range l.nodes {
+		raw, _ := hex.DecodeString(n.id)
+		at := int(raw[0]) * 36
+		if !bytes.Equal(buckets[at:at+36], mine[at:at+36]) {
 			out = append(out, n.event)
 		}
 	}

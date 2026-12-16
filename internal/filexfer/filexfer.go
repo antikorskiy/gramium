@@ -126,6 +126,19 @@ func dirSize(dir string) (total int64) {
 // Receive stores one file in dir and returns its path. Nothing existing is overwritten,
 // and a broken or altered transfer leaves no file behind.
 func Receive(rw io.ReadWriter, dir string, progress func()) (path string, size int64, err error) {
+	return ReceiveWith(rw, dir, progress, Options{})
+}
+
+// Options changes how a file is stored.
+type Options struct {
+	// Wrap, if set, makes the stored bytes pass through the returned writer, for
+	// example to encrypt them. It is closed before the file is finished.
+	Wrap   func(io.Writer) (io.WriteCloser, error)
+	Suffix string // added to the file name
+}
+
+// ReceiveWith is Receive with options. The checksum is over the file as sent.
+func ReceiveWith(rw io.ReadWriter, dir string, progress func(), opt Options) (path string, size int64, err error) {
 	var line bytes.Buffer
 	var b [1]byte
 	for {
@@ -162,7 +175,15 @@ func Receive(rw io.ReadWriter, dir string, progress func()) (path string, size i
 		os.Remove(tmp.Name()) // gone already after a successful rename
 	}()
 	sum := sha256.New()
-	if err := copyChunks(io.MultiWriter(tmp, sum), rw, h.Size, progress); err != nil {
+	var out io.Writer = tmp
+	var wrapped io.WriteCloser
+	if opt.Wrap != nil {
+		if wrapped, err = opt.Wrap(tmp); err != nil {
+			return "", 0, err
+		}
+		out = wrapped
+	}
+	if err := copyChunks(io.MultiWriter(out, sum), rw, h.Size, progress); err != nil {
 		return "", 0, err
 	}
 	var want [sha256.Size]byte
@@ -172,10 +193,15 @@ func Receive(rw io.ReadWriter, dir string, progress func()) (path string, size i
 	if !bytes.Equal(want[:], sum.Sum(nil)) {
 		return "", 0, errors.New("file checksum does not match")
 	}
+	if wrapped != nil {
+		if err := wrapped.Close(); err != nil {
+			return "", 0, err
+		}
+	}
 	if err := tmp.Close(); err != nil {
 		return "", 0, err
 	}
-	path, err = reserve(dir, SafeName(h.Name))
+	path, err = reserve(dir, SafeName(h.Name)+opt.Suffix)
 	if err != nil {
 		return "", 0, err
 	}

@@ -156,6 +156,12 @@ func (a *App) body(w, h int) []cell {
 		flush(time.Time{})
 	}
 	a.scroll = min(a.scroll, max(len(lines)-h, 0))
+	if a.wantMore && a.scroll == max(len(lines)-h, 0) {
+		a.wantMore = false
+		if m, ok := a.backend.(interface{ More(id string) }); ok {
+			go func(id string) { m.More(id); signal(a.refresh) }(a.current)
+		}
+	}
 	end := len(lines) - a.scroll
 	lines = lines[max(end-h, 0):end]
 	for len(lines) < h {
@@ -176,13 +182,17 @@ func (a *App) name(id string) string {
 	return id
 }
 
+// sideEntries are the rows of the sidebar: the console, the metrics and the chats.
+func (a *App) sideEntries() []Contact {
+	return append([]Contact{{Name: "Console"}, {ID: metricsView, Name: "Metrics"}}, a.contacts...)
+}
+
 func (a *App) sidebar(w, h int) []string {
 	total := 0
 	for _, n := range a.unread {
 		total += n
 	}
-	entries := []Contact{{Name: "Console"}, {ID: metricsView, Name: "Metrics"}}
-	entries = append(entries, a.contacts...)
+	entries := a.sideEntries()
 	selected := 0
 	for i, c := range entries {
 		if c.ID == a.current {
@@ -190,6 +200,7 @@ func (a *App) sidebar(w, h int) []string {
 		}
 	}
 	first := max(selected-h+1, 0)
+	a.sideFirst = first
 	rows := make([]string, 0, h)
 	for i := first; i < len(entries) && len(rows) < h; i++ {
 		c := entries[i]
@@ -239,6 +250,7 @@ func (a *App) render(w, h int) string {
 	if w < 50 {
 		side = 0 // narrow terminals (phones) show only the conversation
 	}
+	a.w, a.h, a.side = w, h, side
 	bodyW := w
 	if side > 0 {
 		bodyW = w - side - 3
@@ -266,11 +278,11 @@ func (a *App) render(w, h int) string {
 		b.WriteString("\x1b[K")
 	}
 
-	hint := " Tab: chats · Esc: console · ↑↓/PgUp/PgDn: scroll · /help · Ctrl+C: quit"
+	hint := " Tab/Alt+1-9: chats · Esc: console · ↑↓/PgUp/PgDn: scroll · Alt+↑↓: commands · F1: help · Ctrl+C: quit"
 	if a.current == metricsView {
 		hint = " ↑↓/PgUp/PgDn: scroll · updates every 2 s · Tab: chats"
 	} else if a.scroll > 0 {
-		hint = fmt.Sprintf(" ↑ %d lines below · PgDn", a.scroll)
+		hint = fmt.Sprintf(" ↑ %d lines below · PgDn or click here", a.scroll)
 	} else if a.busy {
 		hint = " working…"
 	}
@@ -290,6 +302,7 @@ func (a *App) render(w, h int) string {
 		start++
 	}
 	visible := strings.TrimRight(fit(sanitizeInput(shown[start:]), room), " ")
+	a.labelW, a.inputStart = width(label), start
 	col := width(label) + width(string(shown[start:a.cursor])) + 1
 	fmt.Fprintf(&b, "\x1b[%d;1H%s%s\x1b[K\x1b[%d;%dH\x1b[?25h", h, a.paint(a.promptColor(), label), visible, h, col)
 	return b.String()

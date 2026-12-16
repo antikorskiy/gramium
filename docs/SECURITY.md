@@ -69,8 +69,9 @@ a substituted ID. It says nothing about a compromised device.
 ## Files
 
 Files go over `/gramium/file/1.0.0` inside the same second encryption layer, over direct connections only.
-Only saved contacts are accepted. Received files are stored **unencrypted** in `files/` next to the database;
-`/purge` deletes that folder. Treat every received file as untrusted.
+Received files are stored in `files/` encrypted with AES-256-GCM (a key kept in the encrypted database).
+`/files open <name>` writes a **decrypted** copy to `files/opened/`; `/purge` deletes the folder.
+Group members may send files to each other. Treat every received file as untrusted.
 
 ## Groups
 
@@ -93,7 +94,7 @@ Limits and risks:
 - A malicious member can send different branches to different peers; replicas converge after syncing.
 - Event timestamps are claimed by authors.
 - Links are encoded, not encrypted: anyone who reads an invitation or its QR code can use it.
-- An invitation link is a bearer secret: single use, 7 days, redeemed only through its creator.
+- An invitation link is a bearer secret: single use, 7 days, redeemed only through its creator. With `/group invite <group> <contact|id>` it works only for that peer (the check is made by the inviter, so it holds only while the inviter is honest).
 - Events are not signed with a post-quantum algorithm; transport encryption is post-quantum hybrid.
 
 ## Mailboxes

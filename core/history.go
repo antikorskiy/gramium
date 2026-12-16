@@ -249,6 +249,17 @@ func (n *Node) SetVerified(identifier string, verified bool) error {
 
 // ---- notifications ----
 
+// UIMouse reports whether the terminal interface uses the mouse. On by default.
+func (n *Node) UIMouse() bool { return n.setting("ui_mouse") != "off" }
+
+func (n *Node) SetUIMouse(on bool) error {
+	value := "off"
+	if on {
+		value = "on"
+	}
+	return n.setSetting("ui_mouse", value)
+}
+
 // Bell reports whether incoming messages should ring the terminal.
 func (n *Node) Bell() bool { return n.setting("bell") != "off" }
 

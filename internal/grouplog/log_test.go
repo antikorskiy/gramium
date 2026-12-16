@@ -180,8 +180,11 @@ type replica struct {
 	l *Log
 }
 
-func (r replica) Recent() []string              { return r.l.Recent(HaveLimit) }
-func (r replica) Missing(have []string) []Event { return r.l.Missing(have) }
+func (r replica) Recent() []string { return r.l.Recent(HaveLimit) }
+func (r replica) Buckets() []byte  { return r.l.Buckets() }
+func (r replica) Missing(have []string, buckets []byte) []Event {
+	return r.l.MissingFor(have, buckets)
+}
 func (r replica) Add(events []Event) error {
 	for _, e := range events {
 		if _, err := r.l.Add(e); err != nil {
@@ -255,4 +258,27 @@ func FuzzAdd(f *testing.F) {
 		x.Add(Event{Body: data, Sig: ed25519.Sign(owner.priv, append([]byte(domain), data...))})
 		x.Entries()
 	})
+}
+
+// Replicas whose recent events share nothing still converge, by the buckets.
+func TestSyncByBuckets(t *testing.T) {
+	owner, bob := newUser(t), newUser(t)
+	a := group(t, owner, bob)
+	b := clone(t, a)
+	for i := range HaveLimit + 100 {
+		do(t, b, bob, Body{Type: Posted, Text: "b" + strconv.Itoa(i)})
+	}
+	for i := range 20 {
+		do(t, a, owner, Body{Type: Posted, Text: "a" + strconv.Itoa(i)})
+	}
+	// None of b's 500 newest events is known to a.
+	for _, id := range b.Recent(HaveLimit) {
+		if a.Has(id) {
+			t.Fatal("test setup")
+		}
+	}
+	session(t, b, a)
+	if a.Len() != b.Len() || !slices.Equal(texts(a), texts(b)) {
+		t.Fatal(a.Len(), b.Len())
+	}
 }

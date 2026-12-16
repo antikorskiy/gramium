@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -491,7 +492,15 @@ func (n *Node) searchGroups(query, ref string, limit int) ([]Found, error) {
 // ---- invitations ----
 
 // GroupInvite returns a single-use link that lets its holder join through this node.
-func (n *Node) GroupInvite(ref string) (string, error) {
+// If forWhom names a contact or peer ID, only that peer can use it.
+func (n *Node) GroupInvite(ref, forWhom string) (string, error) {
+	var bound []byte
+	if forWhom != "" {
+		var err error
+		if bound, err = n.memberKey(forWhom); err != nil {
+			return "", err
+		}
+	}
 	n.groupMu.Lock()
 	defer n.groupMu.Unlock()
 	l, err := n.find(ref)
@@ -513,6 +522,11 @@ func (n *Node) GroupInvite(ref string) (string, error) {
 	if _, err := n.DB.Exec("INSERT INTO group_invites (hash, gid, expires) VALUES (?, ?, ?)",
 		hash[:], l.ID(), time.Now().Add(inviteTTL).Unix()); err != nil {
 		return "", err
+	}
+	if bound != nil {
+		if _, err := n.DB.Exec("INSERT INTO group_invite_keys (hash, key) VALUES (?, ?)", hash[:], bound); err != nil {
+			return "", err
+		}
 	}
 	inv := link.Invite{Peer: []byte(n.PeerID)}
 	gid, err := hex.DecodeString(l.ID())
@@ -639,8 +653,14 @@ func (r *replica) Recent() []string {
 	return r.log().Recent(grouplog.HaveLimit)
 }
 
+func (r *replica) Buckets() []byte {
+	r.n.groupMu.Lock()
+	defer r.n.groupMu.Unlock()
+	return r.log().Buckets()
+}
+
 // Missing never hands a removed peer anything written after its removal.
-func (r *replica) Missing(have []string) []grouplog.Event {
+func (r *replica) Missing(have []string, buckets []byte) []grouplog.Event {
 	r.n.groupMu.Lock()
 	defer r.n.groupMu.Unlock()
 	l := r.log()
@@ -650,7 +670,7 @@ func (r *replica) Missing(have []string) []grouplog.Event {
 	if l.State().Role(r.peerKey) == grouplog.None {
 		return l.Removal(r.peerKey)
 	}
-	return l.Missing(have)
+	return l.MissingFor(have, buckets)
 }
 
 func (r *replica) Add(events []grouplog.Event) error {
@@ -834,10 +854,17 @@ func (n *Node) redeem(l *grouplog.Log, token, key []byte) error {
 	if err != nil || time.Now().Unix() > expires {
 		return errors.New("invalid or expired invitation")
 	}
+	var bound []byte
+	if err := n.DB.QueryRow("SELECT key FROM group_invite_keys WHERE hash = ?", hash[:]).Scan(&bound); err == nil && !bytes.Equal(bound, key) {
+		return errors.New("invitation is for someone else") // stays valid for its owner
+	}
 	if l.State().Role(key) == grouplog.None {
 		if err := n.write(l, grouplog.Body{Type: grouplog.Joined, Subject: key}); err != nil {
 			return err
 		}
+	}
+	if _, err := n.DB.Exec("DELETE FROM group_invite_keys WHERE hash = ?", hash[:]); err != nil {
+		return err
 	}
 	if _, err := n.DB.Exec("DELETE FROM group_invites WHERE hash = ?", hash[:]); err != nil {
 		return err

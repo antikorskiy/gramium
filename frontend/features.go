@@ -81,8 +81,8 @@ func (c *cli) printAddrQR(n int, addr string) {
 // checkGroupChat limits the commands that take the contact from the open chat.
 func checkGroupChat(cmd string, args []string) error {
 	switch cmd {
-	case "/add", "/delete", "/clear", "/timer", "/safety", "/whois", "/block", "/unblock", "/sendfile":
-		if len(args) == 0 || cmd == "/sendfile" || cmd == "/timer" && isTimerArg(args) {
+	case "/add", "/delete", "/clear", "/timer", "/safety", "/whois", "/block", "/unblock":
+		if len(args) == 0 || cmd == "/timer" && isTimerArg(args) {
 			return errors.New("not available in a group chat")
 		}
 	}
@@ -94,12 +94,16 @@ func (c *cli) isContact(args []string) bool {
 	if len(args) < 2 {
 		return false
 	}
+	if strings.HasPrefix(args[0], "#") {
+		return true
+	}
 	_, err := c.node.FindContact(args[0])
 	return err == nil
 }
 
 const groupUsage = `/group create <name> [contact]... | list | join <link>
-  /group info|invite|leave <group>
+  /group info|leave <group>
+  /group invite <group> [contact|id]   (with a contact or ID: only they can use it)
   /group add|remove <group> <contact>
   /group role <group> <contact> member|moderator|admin
   /group rename <group> <name>
@@ -169,12 +173,20 @@ func (c *cli) group(rest string) error {
 			c.printf("  %s  %s, %s\n", m.PeerID, clean(m.Name), m.Role)
 		}
 		return nil
-	case sub == "invite" && len(args) == 0:
-		invitation, err := node.GroupInvite(ref)
+	case sub == "invite" && len(args) <= 1:
+		who := ""
+		if len(args) == 1 {
+			who = args[0]
+		}
+		invitation, err := node.GroupInvite(ref, who)
 		if err != nil {
 			return err
 		}
-		c.println("[WARN] Send privately: whoever uses this link first joins and reads all history")
+		if len(args) == 1 {
+			c.println("[WARN] Only", clean(args[0]), "can use this link, but send it privately anyway")
+		} else {
+			c.println("[WARN] Send privately: whoever uses this link first joins and reads all history")
+		}
 		c.println(invitation)
 		c.printQR(qrLink(invitation))
 		c.println("[INFO] Single use, valid 7 days. Join with: /group join <link>")
@@ -231,6 +243,29 @@ func (c *cli) mailbox(args []string) error {
 		c.printf("[INFO] Holding mail for contacts: %s (%d stored)\n", yes(node.MailServe()), node.MailStored())
 	default:
 		return usage(form)
+	}
+	return nil
+}
+
+func (c *cli) files(args []string) error {
+	node := c.node
+	if len(args) == 2 && args[0] == "open" {
+		path, err := node.OpenFile(args[1])
+		if err != nil {
+			return err
+		}
+		c.println("[WARNING] A decrypted copy is at", path, "- /purge deletes it")
+		return nil
+	}
+	if len(args) != 0 {
+		return usage("/files [open <name>]")
+	}
+	names := node.ReceivedFiles()
+	if len(names) == 0 {
+		c.println("[INFO] No received files")
+	}
+	for _, name := range names {
+		c.println("  " + clean(name))
 	}
 	return nil
 }

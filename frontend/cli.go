@@ -27,6 +27,7 @@ import (
 	"gramium/core"
 	"gramium/internal/qr"
 	"gramium/internal/safe"
+	"gramium/internal/sound"
 	"gramium/internal/tui"
 )
 
@@ -59,7 +60,8 @@ const helpText = `
 
   MESSAGES (in a chat, a line without / is sent; a line with / is never sent)
     /send <name|id|#group> <text>  send; queued and retried while the peer is offline
-    /sendfile <name> <path>      send a file (both online, direct connection)
+    /sendfile <name|#group> <path>  send a file (both online, direct connection)
+    /files [open <name>]         received files (stored encrypted); open decrypts a copy
     /history <name|id> [n]       last n messages (default 20)
     /verify                      check history integrity
     /search <text>               search this chat, or all chats from the console
@@ -67,12 +69,13 @@ const helpText = `
     /clear                       delete the history of this chat on this device
     /timer [off|30s|5m|2h|7d]    disappearing messages in this chat
     /safety [verified|unverify]  compare the safety number with your contact
-    /bell [on|off]               sound for new messages
+    /bell [on|off]               notification sound for new messages
+    /mouse [on|off]              mouse in the terminal UI: click chats, wheel scrolls
     (in the console, name the contact first: /delete bob 5, /timer bob 1h)
 
   GROUPS (up to 50 members, signed replicated history)
     /group create <name> [contact]...   /group list
-    /group invite <group>               single-use link; /group join <link>
+    /group invite <group> [contact|id]  single-use link; /group join <link>
     /group add|remove <group> <contact>
     /group role <group> <contact> member|moderator|admin
     /group rename|info|leave <group>
@@ -106,6 +109,24 @@ type cli struct {
 	con     tui.Console // the plain terminal at login, then the TUI
 	app     atomic.Pointer[tui.App]
 	purged  bool
+
+	limitMu sync.Mutex
+	limits  map[string]int // messages shown per chat, grown by scrolling up
+}
+
+const (
+	startMessages = 500
+	maxMessages   = 20000
+)
+
+// More loads older messages of a chat.
+func (c *cli) More(id string) {
+	c.limitMu.Lock()
+	defer c.limitMu.Unlock()
+	if c.limits == nil {
+		c.limits = make(map[string]int)
+	}
+	c.limits[id] = min(max(c.limits[id], startMessages)*2, maxMessages)
 }
 
 var prefixStyles = []struct {
@@ -192,7 +213,29 @@ func clean(s string) string {
 	return safe.Text(s, core.MaxMessageSize)
 }
 
+// edit reads a line with the terminal's own editing keys, character by character, so
+// that Backspace works with any alphabet. It returns false if stdin is not a terminal.
+func (c *cli) edit(prompt string, secret bool) (string, bool, error) {
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) || !term.IsTerminal(int(os.Stdout.Fd())) || c.in.Buffered() > 0 {
+		return "", false, nil
+	}
+	state, err := term.MakeRaw(fd)
+	if err != nil {
+		return "", false, nil
+	}
+	defer term.Restore(fd, state)
+	restore, _ := tui.EnableVT()
+	defer restore()
+	cols, _, _ := term.GetSize(int(os.Stdout.Fd()))
+	text, err := tui.ReadLine(os.Stdin, os.Stdout, prompt, secret, cols)
+	return text, true, err
+}
+
 func (c *cli) readLine(prompt string) (string, error) {
+	if text, ok, err := c.edit(prompt, false); ok {
+		return strings.TrimSpace(text), err
+	}
 	fmt.Print(prompt)
 	line, err := c.in.ReadString('\n')
 	if err != nil && (line == "" || !errors.Is(err, io.EOF)) {
@@ -202,6 +245,9 @@ func (c *cli) readLine(prompt string) (string, error) {
 }
 
 func (c *cli) readSecret(prompt string) (string, error) {
+	if text, ok, err := c.edit(prompt, true); ok {
+		return text, err
+	}
 	fd := int(os.Stdin.Fd())
 	if !term.IsTerminal(fd) || c.in.Buffered() > 0 {
 		return c.readLine(prompt)
@@ -365,7 +411,9 @@ func (c *cli) onEvent(e core.Event) {
 	defer c.out.Unlock()
 	fmt.Println()
 	if e.Kind == core.EventMessage && c.node.Bell() {
-		fmt.Print("\a")
+		if !sound.Play() {
+			fmt.Print("\a")
+		}
 	}
 	plainConsole{c}.Print(style, line)
 	fmt.Print("> ")
@@ -399,7 +447,10 @@ func (c *cli) History(id string) ([]tui.Message, error) {
 	if strings.HasPrefix(id, "#") {
 		history = c.node.GroupHistory
 	}
-	messages, err := history(id, 500)
+	c.limitMu.Lock()
+	limit := max(c.limits[id], startMessages)
+	c.limitMu.Unlock()
+	messages, err := history(id, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -593,6 +644,8 @@ func (c *cli) runTUI() error {
 	}
 
 	app := tui.New(c, c.color)
+	app.Commands = commandNames
+	app.SetMouse(c.node.UIMouse())
 	c.con = app
 	c.warnNetwork()
 	app.Print(tui.Dim, "Add a contact: /add <name> <id>   Proxy: /proxy   All commands: /help")
@@ -700,6 +753,9 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 		}
 		c.println("[INFO] Sending; keep Gramium running")
 
+	case "/files":
+		return false, c.files(args)
+
 	case "/mailbox":
 		return false, c.mailbox(args)
 
@@ -787,7 +843,7 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 	case "/lan", "/pex":
 		return false, c.discoveryCommand(cmd, args)
 
-	case "/search", "/delete", "/clear", "/timer", "/safety", "/bell":
+	case "/search", "/delete", "/clear", "/timer", "/safety", "/bell", "/mouse":
 		return false, c.historyCommand(cmd, rest, args)
 
 	case "/bootstrap":
@@ -1266,3 +1322,9 @@ func (c *cli) warnNetwork() {
 		c.println("[WARNING] anonymity mode only hides your address behind the proxy; it does not make you anonymous")
 	}
 }
+
+// commandNames are completed with Tab.
+var commandNames = []string{"/add", "/addr", "/bell", "/block", "/bootstrap", "/changepass", "/clear", "/decryptdb",
+	"/delete", "/files", "/group", "/header", "/help", "/history", "/ip", "/key", "/lan", "/list", "/mailbox",
+	"/me", "/metrics", "/mouse", "/pex", "/ping", "/proxy", "/purge", "/qr", "/remove", "/search", "/send", "/sendfile",
+	"/setmeta", "/safety", "/status", "/switch", "/timer", "/unblock", "/verify", "/whois"}
