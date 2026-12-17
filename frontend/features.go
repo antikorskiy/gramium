@@ -220,13 +220,18 @@ func (c *cli) group(rest string) error {
 
 func (c *cli) mailbox(args []string) error {
 	node := c.node
-	const form = "/mailbox add|remove <contact> | serve on|off | list"
+	const form = "/mailbox add|remove <contact> | serve on|off | rotate | list"
 	switch {
 	case len(args) == 2 && (args[0] == "add" || args[0] == "remove"):
 		if err := node.SetMailbox(args[1], args[0] == "add"); err != nil {
 			return err
 		}
 		c.println("[OK] Done. Contacts learn this with your next message to them.")
+	case len(args) == 1 && args[0] == "rotate":
+		if err := node.RotateMailKey(); err != nil {
+			return err
+		}
+		c.println("[OK] New sealing key. Mail sealed to the old key still opens for 7 days, then the old key is deleted. Keys also rotate every 3 days.")
 	case len(args) == 2 && args[0] == "serve" && (args[1] == "on" || args[1] == "off"):
 		if err := node.SetMailServe(args[1] == "on"); err != nil {
 			return err

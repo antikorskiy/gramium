@@ -14,6 +14,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 
+	"gramium/internal/keyring"
 	"gramium/internal/safe"
 	"gramium/internal/seal"
 )
@@ -23,6 +24,10 @@ import (
 const (
 	mailboxProtocol = protocol.ID("/gramium/mailbox/1.0.0")
 	mailInterval    = time.Minute
+	// A new sealing key every few days; the old one stays valid for as long as a
+	// sender may still hold it (outbox lifetime plus margin), then is deleted.
+	mailRotateEvery = 3 * 24 * time.Hour
+	mailKeyKeep     = outboxTTL + 2*time.Hour
 	maxMailboxes    = 3
 	mailPerUser     = 100
 	mailPerSender   = 50
@@ -62,17 +67,89 @@ func readJSON(s network.Stream, v any) error {
 
 func mailContext(from, to string) []byte { return []byte("gramium mail|" + from + "|" + to) }
 
-// mailKey is the private key that opens messages left for this node.
-func (n *Node) mailKey() ([]byte, error) {
-	if v := n.setting("mail_private"); v != "" {
-		return base64.StdEncoding.DecodeString(v)
+// mailRingLocked loads the sealing keys, creating them (or upgrading the single
+// key of older builds) on first use. The caller holds mailMu.
+func (n *Node) mailRingLocked() (*keyring.Ring, error) {
+	now := time.Now()
+	if v := n.setting("mail_ring"); v != "" {
+		return keyring.Parse(v, nil, now)
 	}
-	key, err := seal.NewPrivate()
+	var key []byte
+	if v := n.setting("mail_private"); v != "" {
+		var err error
+		if key, err = base64.StdEncoding.DecodeString(v); err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		if key, err = seal.NewPrivate(); err != nil {
+			return nil, err
+		}
+	}
+	ring := keyring.New(key, now)
+	if err := n.setSetting("mail_ring", ring.Encode()); err != nil {
+		return nil, err
+	}
+	return ring, n.setSetting("mail_private", "")
+}
+
+// mailKey is the private key that senders use now.
+func (n *Node) mailKey() ([]byte, error) {
+	n.mailMu.Lock()
+	defer n.mailMu.Unlock()
+	ring, err := n.mailRingLocked()
 	if err != nil {
 		return nil, err
 	}
-	return key, n.setSetting("mail_private", base64.StdEncoding.EncodeToString(key))
+	return ring.Current, nil
 }
+
+// mailKeys lists keys that may still open arriving mail, current first.
+func (n *Node) mailKeys() ([][]byte, error) {
+	n.mailMu.Lock()
+	defer n.mailMu.Unlock()
+	ring, err := n.mailRingLocked()
+	if err != nil {
+		return nil, err
+	}
+	return ring.Keys(), nil
+}
+
+// rotateMailKey replaces the sealing key when forced or due, and deletes retired
+// keys that no message can still be sealed to. Contacts learn the new public key
+// with our next message to them; mail sealed to the old key still opens until it
+// is pruned, which is also when that mail loses any chance of being read later.
+func (n *Node) rotateMailKey(force bool) error {
+	n.mailMu.Lock()
+	ring, err := n.mailRingLocked()
+	if err != nil {
+		n.mailMu.Unlock()
+		return err
+	}
+	now := time.Now()
+	changed := ring.Prune(now, mailKeyKeep) > 0
+	rotated := false
+	if force || ring.Due(now, mailRotateEvery) {
+		next, err := seal.NewPrivate()
+		if err != nil {
+			n.mailMu.Unlock()
+			return err
+		}
+		ring.Rotate(next, now)
+		changed, rotated = true, true
+	}
+	if changed {
+		err = n.setSetting("mail_ring", ring.Encode())
+	}
+	n.mailMu.Unlock()
+	if err != nil || !rotated {
+		return err
+	}
+	return n.loadMail()
+}
+
+// RotateMailKey starts a new sealing key now.
+func (n *Node) RotateMailKey() error { return n.rotateMailKey(true) }
 
 func (n *Node) mailboxIDs() []string {
 	var ids []string
@@ -247,6 +324,9 @@ func (n *Node) deposit(c Contact, env envelope) error {
 	ctx, cancel := context.WithTimeout(n.ctx, DeliveryTimeout)
 	defer cancel()
 	err = errors.New("no mailbox answered")
+	delivered := 0
+	// Every mailbox gets a copy: if one is gone for good, the others still hold the
+	// message. The recipient remembers message IDs, so copies show up once.
 	for _, box := range boxes {
 		s, openErr := n.openMailbox(ctx, box)
 		if openErr != nil {
@@ -259,11 +339,15 @@ func (n *Node) deposit(c Contact, env envelope) error {
 		}
 		s.Close()
 		if sendErr == nil && reply.OK {
-			return nil
+			delivered++
+			continue
 		}
 		if reply.Error != "" {
 			err = errors.New("mailbox refused: " + safe.Text(reply.Error, 100))
 		}
+	}
+	if delivered > 0 {
+		return nil
 	}
 	return err
 }
@@ -459,7 +543,7 @@ func (n *Node) openMail(from string, blob []byte) error {
 	if err != nil {
 		return err
 	}
-	private, err := n.mailKey()
+	keys, err := n.mailKeys()
 	if err != nil {
 		return err
 	}
@@ -467,10 +551,16 @@ func (n *Node) openMail(from string, blob []byte) error {
 	if err != nil {
 		return err
 	}
-	plain, err := seal.Open(private, func(msg, sig []byte) bool {
-		ok, err := public.Verify(msg, sig)
-		return ok && err == nil
-	}, mailContext(pid.String(), n.PeerID.String()), psk, blob)
+	var plain []byte
+	for _, private := range keys {
+		plain, err = seal.Open(private, func(msg, sig []byte) bool {
+			ok, err := public.Verify(msg, sig)
+			return ok && err == nil
+		}, mailContext(pid.String(), n.PeerID.String()), psk, blob)
+		if err == nil {
+			break
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -512,6 +602,9 @@ func (n *Node) mailLoop() {
 		case <-n.ctx.Done():
 			return
 		case <-timer.C:
+		}
+		if err := n.rotateMailKey(false); err != nil && n.ctx.Err() == nil {
+			n.emit(Event{Kind: EventWarning, Text: "mail key rotation: " + safe.Text(err.Error(), 150)})
 		}
 		n.fetchMail()
 		n.dropOldMail()

@@ -51,3 +51,47 @@ func ParseTTL(s string) (time.Duration, error) {
 	}
 	return 0, bad
 }
+
+const crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+// Fingerprint is a short code, the same on both sides of a conversation (60 bits, as
+// XXXX-XXXX-XXXX), derived from both peer IDs with SHA-512. If someone in the middle
+// swaps a key, each side sees a different code, so reading it aloud or comparing it
+// in another channel exposes the swap. Use SafetyNumber for the longer, stronger form.
+func Fingerprint(idA, idB string) string {
+	if idB < idA {
+		idA, idB = idB, idA
+	}
+	sum := sha512.Sum512([]byte("gramium fingerprint v1\x00" + idA + "\x00" + idB))
+	out := make([]byte, 0, 14)
+	for i := range 12 {
+		if i > 0 && i%4 == 0 {
+			out = append(out, '-')
+		}
+		out = append(out, crockford[sum[i]&31])
+	}
+	return string(out)
+}
+
+// emojis are 64 single-code-point pictures that look different from one another.
+var emojis = []string{
+	"🐶", "🐱", "🐭", "🐹", "🐰", "🦊", "🐻", "🐼", "🐨", "🐯", "🦁", "🐮", "🐷", "🐸", "🐵", "🐔",
+	"🐧", "🐦", "🦆", "🦉", "🐺", "🐗", "🐴", "🦄", "🐝", "🦋", "🐌", "🐞", "🐢", "🐍", "🐙", "🦀",
+	"🐠", "🐬", "🐳", "🐘", "🌵", "🌲", "🌴", "🍀", "🍁", "🍄", "🌸", "🌻", "🌙", "⭐", "🔥", "💧",
+	"🍎", "🍌", "🍇", "🍓", "🍒", "🍕", "🍔", "🍩", "🎈", "🎁", "🔑", "🚀", "⚽", "🎲", "🎸", "🔔",
+}
+
+// EmojiFingerprint is the same code as Fingerprint, but as 10 pictures (6 bits each, 60 bits),
+// which are quicker to compare by eye. It uses different bytes of the hash, so it is an
+// independent check, not a re-encoding.
+func EmojiFingerprint(idA, idB string) string {
+	if idB < idA {
+		idA, idB = idB, idA
+	}
+	sum := sha512.Sum512([]byte("gramium fingerprint v1\x00" + idA + "\x00" + idB))
+	var b strings.Builder
+	for i := range 10 {
+		b.WriteString(emojis[sum[16+i]&63])
+	}
+	return b.String()
+}

@@ -1,7 +1,8 @@
 // Package seal encrypts a message for a recipient who is offline: ephemeral X25519
 // and ML-KEM-1024 to the recipient's long-term keys, an optional shared key, and a
-// signature of the sender. Unlike a live stream it has no forward secrecy: whoever
-// later obtains the recipient's keys can open stored messages.
+// signature of the sender. Unlike a live stream it has no forward secrecy of its own: whoever
+// later obtains the recipient's keys can open stored messages. The node therefore
+// rotates and deletes those keys (see internal/keyring).
 package seal
 
 import (

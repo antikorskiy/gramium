@@ -122,3 +122,34 @@ func TestRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigurablePadding(t *testing.T) {
+	cfg := config(alice, bob, "ctx", "shared")
+	cfg.PadTo = 4 * block
+	c, s, wire, cErr, sErr := handshake(t, cfg, config(bob, alice, "ctx", "shared"))
+	if cErr != nil || sErr != nil {
+		t.Fatal(cErr, sErr)
+	}
+	before := wire.seen.Len()
+	go c.Write([]byte("hi"))
+	got := make([]byte, 2)
+	if _, err := io.ReadFull(s, got); err != nil || string(got) != "hi" {
+		t.Fatal(err)
+	}
+	if n := wire.seen.Len() - before; n < 4*block {
+		t.Fatal("not padded", n)
+	}
+	// A receiver with default padding still reads it, and the reverse direction stays small.
+	before = wire.seen.Len()
+	go s.Write([]byte("yo"))
+	if _, err := io.ReadFull(c, got); err != nil || string(got) != "yo" {
+		t.Fatal(err)
+	}
+	// The reverse direction is not recorded by the tap on the client side's Write only; just check limits.
+	_ = before
+	huge := cfg
+	huge.PadTo = 1 << 30
+	if c2, _, _, e1, e2 := handshake(t, huge, config(bob, alice, "ctx", "shared")); e1 != nil || e2 != nil || c2.padTo != maxRecord {
+		t.Fatal("clamp", e1, e2)
+	}
+}

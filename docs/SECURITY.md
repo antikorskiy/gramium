@@ -102,9 +102,53 @@ Limits and risks:
 A mailbox is a contact's node that holds messages while you are offline. Serving is off by default.
 Messages are sealed to the recipient (X25519 + ML-KEM-1024), signed by the sender and bound to the contact's
 shared key if one is set. The mailbox cannot read them, but sees both peer IDs, sizes and times.
-It can drop or delay messages. Unlike direct messages, **mailbox messages have no forward secrecy**:
-whoever later steals your database and a recorded sealed message can decrypt it.
-They are kept for at most 7 days.
+It can drop or delay messages. Direct streams have forward secrecy (fresh X25519 + ML-KEM keys per stream). Mailbox messages have
+**limited** forward secrecy: the sealing key rotates every 3 days (`/mailbox rotate` does it now), and a retired key
+is deleted after 7 days 2 hours, once no message sealed to it can still be waiting. Before that time, whoever steals
+your database and a recorded sealed message can decrypt it; after it, they cannot. Contacts learn the new public key
+with your next message to them; a contact who does not hear from you for more than 10 days may seal to a deleted key,
+and that message is dropped (the sender sees it as undelivered). Messages are kept for at most 7 days.
+Messages are left in every mailbox you listed, so one lost mailbox does not lose them; you receive each once.
+
+## Identity, padding and metadata
+
+A peer ID is the hash of the identity key, so a contact cannot swap keys under the same ID: a new key means a new
+ID, which you see as a new, unsaved contact. Compare safety numbers (`/safety`) in person to rule out a substituted ID
+at the first exchange. Gramium keeps a local record per contact (`/safety <contact> history`): when you verified,
+and when the contact changed its name (you also get a notice; for a verified contact the notice says to check in person).
+There is no global key-transparency log: that needs a central or federated log, which Gramium avoids.
+
+Every record is padded to a multiple of 1 KiB; `/padding 4` or `16` raises the minimum, which hides more of the
+message-size pattern at the cost of bandwidth. It does not hide timing or add cover traffic, so it does not stop
+a global observer who correlates timing. `/privacy minimal` stops sending client version and system to contacts.
+
+## Key code in the chat title
+
+The title of every chat shows a short key code (`XXXX-XXXX-XXXX`, 60 bits of SHA-512 over both peer IDs) and the same check as ten emoji (another 60 bits of the same hash), with a check mark
+once you marked the contact verified. Both people see the same code. If someone swaps a key in the middle, each side gets a
+different code. Read it aloud or compare it through another channel; for a stronger check use the 60-digit safety number
+(`/safety`). 60 bits resists accidental mismatch and casual forgery, but not an attacker who can spend about 2^60 work
+on generating look-alike identities for one specific pair, so verify with the full safety number when the stakes are high.
+
+## Screen lock
+
+The interface hides everything after 15 minutes without input (`/lock <minutes>` changes it, `/lock off` disables it).
+Unlocking asks for the login secret again. This protects against someone walking up to an unlocked screen; it does not
+protect against a compromised computer: the open database stays in process memory.
+
+## Session reset
+
+Direct messages and files use a fresh key exchange per stream, so there is no long-lived session state to reset or to
+leave compromised. Rotating the identity itself means a new peer ID and re-adding contacts. Mailbox sealing keys rotate
+on their own (see Mailboxes).
+
+## Backups
+
+`/backup [file]` writes all contacts, history, groups and keys to a file encrypted with AES-256-GCM under a key derived
+with Argon2id (time 3, 64 MiB, 4 threads) from a separate backup passphrase (at least 12 characters). Anyone with the
+file and the passphrase owns the account, so keep them apart. Restore into an empty data directory with
+`gramium -restore <file>`; the restored account uses the master-key login method with a new password. Never run the
+same account on two computers at once: both would send messages from one identity.
 
 ## Releases
 

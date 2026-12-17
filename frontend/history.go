@@ -5,10 +5,12 @@ import (
 	"strings"
 	"time"
 
+	"gramium/core"
+	"gramium/internal/qfilter"
 	"gramium/internal/safe"
 )
 
-func isSafetyArg(s string) bool { return s == "verified" || s == "unverify" }
+func isSafetyArg(s string) bool { return s == "verified" || s == "unverify" || s == "history" }
 
 // isTimerArg reports whether the arguments are only a time, so the contact is the open chat.
 func isTimerArg(args []string) bool {
@@ -24,13 +26,19 @@ func (c *cli) historyCommand(cmd, rest string, args []string) error {
 	node := c.node
 	switch cmd {
 	case "/search":
-		if rest == "" {
-			return usage("/search <text>")
+		query, filter := searchFilters(unquote(rest))
+		if query == "" && !filter.active() {
+			return usage("/search <text> [from:me|from:them] [since:YYYY-MM-DD] [before:YYYY-MM-DD]")
 		}
-		found, err := node.Search(unquote(rest), c.con.Current(), 50)
+		limit := 50
+		if filter.active() {
+			limit = 1000
+		}
+		found, err := node.Search(query, c.con.Current(), limit)
 		if err != nil {
 			return err
 		}
+		found = filter.apply(found, 50)
 		if len(found) == 0 {
 			c.println("[INFO] Nothing found")
 		}
@@ -102,8 +110,21 @@ func (c *cli) historyCommand(cmd, rest string, args []string) error {
 		c.println("[WARNING] The other side can keep a copy or a screenshot")
 
 	case "/safety":
+		if len(args) == 2 && args[1] == "history" {
+			log, err := node.TrustLog(args[0])
+			if err != nil {
+				return err
+			}
+			if len(log) == 0 {
+				c.println("[INFO] Nothing recorded yet")
+			}
+			for _, e := range log {
+				c.printf("  %s  %s\n", e.Time.Format("2006-01-02 15:04"), clean(e.Event))
+			}
+			return nil
+		}
 		if len(args) < 1 || len(args) > 2 || len(args) == 2 && !isSafetyArg(args[1]) {
-			return usage("/safety <contact> [verified|unverify]")
+			return usage("/safety <contact> [verified|unverify|history]")
 		}
 		if len(args) == 2 {
 			if err := node.SetVerified(args[0], args[1] == "verified"); err != nil {
@@ -113,6 +134,11 @@ func (c *cli) historyCommand(cmd, rest string, args []string) error {
 		number, verified, err := node.SafetyNumber(args[0])
 		if err != nil {
 			return err
+		}
+		if peer, err := node.FindContact(args[0]); err == nil {
+			fingerprint, emoji, _ := node.Fingerprint(peer.PeerID)
+			c.println("Key code: ", fingerprint, "(shown in the chat title; must be identical on both sides)")
+			c.println("Key emoji:", emoji)
 		}
 		c.println("Safety number:", number)
 		c.printQR(number)
@@ -135,6 +161,88 @@ func (c *cli) historyCommand(cmd, rest string, args []string) error {
 		}
 		c.println("[INFO] Mouse:", yes(node.UIMouse()), "(off lets the terminal select text; with it on, hold Shift to select)")
 
+	case "/diag":
+		for _, f := range c.Diagnose() {
+			c.printf("[%s] %s\n", f.Level, f.Text)
+		}
+
+	case "/lock":
+		if len(args) == 1 && args[0] != "now" {
+			minutes, err := strconv.Atoi(strings.TrimSuffix(args[0], "m"))
+			if args[0] == "off" {
+				minutes, err = 0, nil
+			}
+			if err != nil {
+				return usage("/lock [now|off|<minutes>]")
+			}
+			if err := node.SetLockAfter(minutes); err != nil {
+				return err
+			}
+		} else if len(args) > 1 {
+			return usage("/lock [now|off|<minutes>]")
+		}
+		if len(args) == 1 && args[0] == "now" {
+			if app := c.app.Load(); app != nil {
+				app.Lock()
+			} else {
+				c.println("[INFO] Locking works in the full-screen interface")
+			}
+			return nil
+		}
+		if after := node.LockAfter(); after > 0 {
+			c.printf("[INFO] The screen locks after %d minutes without input; /lock now locks it at once\n", int(after.Minutes()))
+		} else {
+			c.println("[INFO] Automatic lock is off")
+		}
+
+	case "/forward":
+		first, target := cut(rest)
+		to, _ := cut(target)
+		id, err := strconv.ParseInt(strings.TrimPrefix(first, "#"), 10, 64)
+		if err != nil || to == "" {
+			return usage("/forward <message-number> <name|id|#group>   (numbers are shown by /search)")
+		}
+		m, from, err := node.MessageByID(id)
+		if err != nil {
+			return err
+		}
+		who := "me"
+		if !m.Outgoing {
+			who = from.ShortLabel()
+		}
+		if err := c.Send(to, "↪ forwarded from "+who+": "+m.Text); err != nil {
+			return err
+		}
+		c.println("[OK] Forwarded; the text shows who wrote it, but the recipient cannot verify that")
+
+	case "/padding":
+		if len(args) == 1 {
+			kib, err := strconv.Atoi(args[0])
+			if err != nil {
+				return usage("/padding [1|4|16]")
+			}
+			if err := node.SetPadding(kib); err != nil {
+				return err
+			}
+		} else if len(args) != 0 {
+			return usage("/padding [1|4|16]")
+		}
+		c.printf("[INFO] Every record you send is at least %d KiB (applies to new connections). Larger hides sizes better and costs bandwidth.\n", node.Padding()>>10)
+
+	case "/privacy":
+		if len(args) == 1 && (args[0] == "minimal" || args[0] == "normal") {
+			if err := node.SetMinimalMeta(args[0] == "minimal"); err != nil {
+				return err
+			}
+		} else if len(args) != 0 {
+			return usage("/privacy [minimal|normal]")
+		}
+		if node.MinimalMeta() {
+			c.println("[INFO] Metadata: minimal (contacts do not see your version or system)")
+		} else {
+			c.println("[INFO] Metadata: normal (contacts see client name, version and system)")
+		}
+
 	case "/bell":
 		if len(args) == 1 && (args[0] == "on" || args[0] == "off") {
 			if err := node.SetBell(args[0] == "on"); err != nil {
@@ -146,4 +254,30 @@ func (c *cli) historyCommand(cmd, rest string, args []string) error {
 		c.println("[INFO] Bell:", yes(node.Bell()))
 	}
 	return nil
+}
+
+type searchFilter struct{ qfilter.Filter }
+
+func (f searchFilter) active() bool { return f.Active() }
+
+func searchFilters(rest string) (string, searchFilter) {
+	q, f := qfilter.Parse(rest, time.Local)
+	return q, searchFilter{f}
+}
+
+// apply keeps matching results, newest first, up to limit.
+func (f searchFilter) apply(found []core.Found, limit int) []core.Found {
+	if !f.active() {
+		return found
+	}
+	var out []core.Found
+	for _, x := range found {
+		if f.Match(x.Message.Outgoing, x.Message.Time) {
+			out = append(out, x)
+			if len(out) == limit {
+				break
+			}
+		}
+	}
+	return out
 }

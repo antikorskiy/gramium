@@ -17,6 +17,7 @@ type options struct {
 	mode    string
 	plain   bool
 	port    int
+	restore string
 }
 
 func main() {
@@ -26,6 +27,7 @@ func main() {
 	flag.Bool("cli", true, "run in CLI mode (the only mode until the GUI exists)")
 	plain := flag.Bool("plain", false, "line-by-line interface instead of the full-screen one")
 	port := flag.Int("port", 0, "fixed listening port, for running your own bootstrap node")
+	restore := flag.String("restore", "", "create the account from an encrypted backup file (only in an empty data directory)")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 	if *showVersion {
@@ -33,7 +35,7 @@ func main() {
 		return
 	}
 
-	opts := options{port: *port, plain: *plain, proxy: *proxy, dataDir: *dataDir, mode: core.ModeSpeed}
+	opts := options{port: *port, plain: *plain, restore: *restore, proxy: *proxy, dataDir: *dataDir, mode: core.ModeSpeed}
 	if *anonymity {
 		opts.mode = core.ModeAnonymity
 	}

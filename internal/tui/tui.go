@@ -2,6 +2,7 @@
 package tui
 
 import (
+	"encoding/base64"
 	"errors"
 	"io"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"gramium/internal/clip"
 	"gramium/internal/sound"
 )
 
@@ -32,6 +34,10 @@ type Contact struct {
 	Unknown bool
 	Blocked bool
 	Group   bool
+	// Fingerprint is the short key code both sides see; Verified means the user checked it.
+	Fingerprint string
+	Emoji       string
+	Verified    bool
 }
 
 // Line is one row of the metrics view.
@@ -39,6 +45,15 @@ type Line struct {
 	Style Style
 	Text  string
 }
+
+// Field is one line of the profile: what it is, and the value that can be copied.
+type Field struct {
+	Label string
+	Value string
+}
+
+// profileView is the ID of the profile view.
+const profileView = "\x00profile"
 
 // metricsView is the ID of the metrics view; no contact can have it.
 const metricsView = "\x00metrics"
@@ -70,6 +85,13 @@ type Backend interface {
 	Command(line string, c Console) (quit bool, err error)
 }
 
+// Locker is an optional part of Backend: the screen locks after inactivity and
+// Unlock must verify the user (it may call c.Ask).
+type Locker interface {
+	LockAfter() time.Duration // zero: never
+	Unlock(c Console) error
+}
+
 var ErrCancelled = errors.New("cancelled")
 
 const (
@@ -94,22 +116,33 @@ type App struct {
 	backend Backend
 	color   bool
 
-	mu       sync.Mutex
-	contacts []Contact
-	messages []Message
-	status   []string
-	metrics  []Line
-	log      []logLine
-	unread   map[string]int
-	current  string // contact ID; empty means the console
-	openedAt time.Time
-	cmdView  string // chat the running command was typed in
-	input    []rune
-	cursor   int
-	history  []string
-	histPos  int
-	scroll   int
-	wantMore bool // scrolled to the top: load older messages
+	mu           sync.Mutex
+	contacts     []Contact
+	messages     []Message
+	status       []string
+	metrics      []Line
+	log          []logLine
+	unread       map[string]int
+	current      string // contact ID; empty means the console
+	openedAt     time.Time
+	cmdView      string // chat the running command was typed in
+	input        []rune
+	cursor       int
+	history      []string
+	histPos      int
+	scroll       int
+	profile      []Field
+	locked       bool
+	unlocking    bool
+	lockNote     string
+	lastInput    time.Time
+	profSel      int
+	profileStart []int // first body line of each field, and the line after its last
+	profileEnd   []int
+	toCopy       string
+	flash        string
+	flashUntil   time.Time
+	wantMore     bool // scrolled to the top: load older messages
 
 	// Layout of the last frame, for mouse clicks.
 	w, h       int
@@ -136,13 +169,14 @@ type App struct {
 
 func New(backend Backend, color bool) *App {
 	return &App{
-		backend: backend,
-		color:   color,
-		unread:  make(map[string]int),
-		redraw:  make(chan struct{}, 1),
-		refresh: make(chan struct{}, 1),
-		done:    make(chan struct{}),
-		mouse:   true,
+		backend:   backend,
+		color:     color,
+		unread:    make(map[string]int),
+		redraw:    make(chan struct{}, 1),
+		refresh:   make(chan struct{}, 1),
+		done:      make(chan struct{}),
+		mouse:     true,
+		lastInput: time.Now(),
 	}
 }
 
@@ -298,12 +332,16 @@ func (a *App) load() {
 
 	contacts, err := a.backend.Contacts()
 	var messages []Message
-	if err == nil && id != "" && id != metricsView {
+	if err == nil && id != "" && id != metricsView && id != profileView {
 		messages, err = a.backend.History(id)
 	}
 	var metrics []Line
 	if id == metricsView {
 		metrics = a.backend.Metrics()
+	}
+	var profile []Field
+	if p, ok := a.backend.(interface{ Profile() []Field }); ok && id == profileView {
+		profile = p.Profile()
 	}
 	status := a.backend.Status()
 
@@ -313,8 +351,12 @@ func (a *App) load() {
 		a.contacts = contacts
 		if a.current == id {
 			a.messages, a.metrics = messages, metrics
+			if id == profileView {
+				a.profile = profile
+				a.profSel = min(a.profSel, max(len(profile)-1, 0))
+			}
 			// A removed contact has no chat any more.
-			if id != "" && id != metricsView && !a.has(id) {
+			if id != "" && id != metricsView && id != profileView && !a.has(id) {
 				a.open("")
 			}
 		}
@@ -355,6 +397,7 @@ func (a *App) Run(in io.Reader, out io.Writer, size func() (int, int, error)) er
 		defer tick.Stop()
 		for {
 			a.load()
+			a.checkLock()
 			select {
 			case <-a.done:
 				return
@@ -371,6 +414,18 @@ func (a *App) Run(in io.Reader, out io.Writer, size func() (int, int, error)) er
 	draw := func() {
 		if nw, nh, err := size(); err == nil && nw > 0 && nh > 0 {
 			w, h = nw, nh
+		}
+		if text, label := a.takeCopy(); text != "" {
+			// The terminal's clipboard (OSC 52) also works over SSH; the system tools
+			// cover terminals that ignore it.
+			io.WriteString(out, "\x1b]52;c;"+base64.StdEncoding.EncodeToString([]byte(text))+"\x07")
+			go func() {
+				if err := clip.Write(text); err != nil {
+					a.setFlash("Copied " + label + " through the terminal; if pasting gives nothing, hold Shift and select")
+				} else {
+					a.setFlash("Copied " + label)
+				}
+			}()
 		}
 		if a.takeRing() {
 			if !sound.Play() {
@@ -400,7 +455,12 @@ func (a *App) Run(in io.Reader, out io.Writer, size func() (int, int, error)) er
 			}
 			var keys []key
 			keys, pending = parseKeys(append(pending, chunk...))
-			for _, k := range keys {
+			for i, k := range keys {
+				// Terminals without bracketed paste deliver a paste as one chunk of
+				// characters with line breaks inside: those must not send anything.
+				if k.code == keyEnter && i < len(keys)-1 && keys[i+1].code == keyRune {
+					k = key{code: keyRune, r: ' '}
+				}
 				if a.handle(k) {
 					return nil
 				}
@@ -425,10 +485,66 @@ func (a *App) handle(k key) bool {
 }
 
 // dispatch is handle with the lock held.
+// Lock hides everything until the user unlocks.
+func (a *App) Lock() {
+	a.mu.Lock()
+	if _, ok := a.backend.(Locker); ok {
+		a.locked, a.lockNote = true, ""
+		a.input, a.cursor = nil, 0
+	}
+	a.mu.Unlock()
+	signal(a.redraw)
+}
+
+// checkLock locks the screen after the configured idle time.
+func (a *App) checkLock() {
+	lk, ok := a.backend.(Locker)
+	if !ok {
+		return
+	}
+	after := lk.LockAfter()
+	a.mu.Lock()
+	idle := after > 0 && !a.locked && len(a.prompts) == 0 && time.Since(a.lastInput) >= after
+	a.mu.Unlock()
+	if idle {
+		a.Lock()
+	}
+}
+
+func (a *App) unlock() {
+	err := a.backend.(Locker).Unlock(a)
+	a.mu.Lock()
+	a.unlocking = false
+	if err == nil {
+		a.locked, a.lockNote = false, ""
+		a.input, a.cursor = nil, 0
+	} else if !errors.Is(err, ErrCancelled) {
+		a.lockNote = sanitize(err.Error())
+	}
+	a.lastInput = time.Now()
+	a.mu.Unlock()
+	signal(a.redraw)
+}
+
 func (a *App) dispatch(k key) bool {
+	a.lastInput = time.Now()
+	if a.locked && len(a.prompts) == 0 {
+		if !a.unlocking {
+			a.unlocking = true
+			go a.unlock()
+		}
+		return false
+	}
 	var asking *prompt
 	if len(a.prompts) > 0 {
 		asking = a.prompts[0]
+	}
+	if a.pasting && k.code != keyRune && k.code != keyPasteEnd {
+		// Whatever else arrives inside a paste is text: breaks and tabs become spaces.
+		if k.code == keyEnter || k.code == keyTab {
+			a.insert(' ')
+		}
+		return false
 	}
 	switch k.code {
 	case keyRune:
@@ -442,7 +558,13 @@ func (a *App) dispatch(k key) bool {
 			a.insert(' ')
 			return false
 		}
+		if a.current == profileView && len(a.input) == 0 && asking == nil {
+			a.copyField(a.profSel)
+			return false
+		}
 		a.submit()
+	case keyPaste:
+		go a.pasteFromClipboard()
 	case keyBackspace:
 		if a.cursor > 0 {
 			a.input = append(a.input[:a.cursor-1], a.input[a.cursor:]...)
@@ -479,6 +601,10 @@ func (a *App) dispatch(k key) bool {
 		a.input = append(a.input[:i], a.input[a.cursor:]...)
 		a.cursor = i
 	case keyUp, keyDown:
+		if a.current == profileView && len(a.input) == 0 && asking == nil && len(a.profile) > 0 {
+			a.moveProfile(map[keyCode]int{keyUp: -1, keyDown: 1}[k.code])
+			return false
+		}
 		// While browsing earlier commands the arrows keep browsing; otherwise they scroll.
 		if asking == nil && a.histPos < len(a.history) {
 			return a.dispatch(key{code: map[keyCode]keyCode{keyUp: keyHistoryBack, keyDown: keyHistoryForward}[k.code]})
@@ -582,7 +708,7 @@ func (a *App) scrollBy(lines int) {
 		lines = -lines
 	}
 	a.scroll = max(a.scroll+lines, 0)
-	a.wantMore = lines > 0 && a.current != "" && a.current != metricsView
+	a.wantMore = lines > 0 && a.current != "" && a.current != metricsView && a.current != profileView
 }
 
 // mouseEvent: the wheel scrolls, a left click chooses a chat, the "lines below" hint
@@ -598,6 +724,13 @@ func (a *App) mouseEvent(k key) {
 		case k.y >= 2 && k.y <= a.h-2 && a.side > 0 && k.x <= a.side:
 			if entries := a.sideEntries(); a.sideFirst+k.y-2 < len(entries) {
 				a.open(entries[a.sideFirst+k.y-2].ID)
+			}
+		case a.current == profileView && k.y >= 2 && k.y <= a.h-2 && k.x > a.side:
+			line := k.y - 2 + a.scroll
+			for i := range a.profileStart {
+				if line >= a.profileStart[i] && line < a.profileEnd[i] {
+					a.copyField(i)
+				}
 			}
 		case k.y == a.h-1 && a.scroll > 0:
 			a.scroll = 0
@@ -675,8 +808,68 @@ func (a *App) open(id string) {
 	signal(a.refresh)
 }
 
+func (a *App) moveProfile(step int) {
+	a.profSel = min(max(a.profSel+step, 0), len(a.profile)-1)
+	if a.profSel < len(a.profileStart) {
+		line, room := a.profileStart[a.profSel], max(a.h-5, 1)
+		if line < a.scroll {
+			a.scroll = line
+		} else if line > a.scroll+room {
+			a.scroll = line - room
+		}
+	}
+}
+
+// copyField asks the main loop to put a profile value on the clipboard.
+func (a *App) copyField(i int) {
+	if i < 0 || i >= len(a.profile) {
+		return
+	}
+	a.profSel = i
+	a.toCopy = a.profile[i].Value
+	a.setFlashLocked("Copying " + a.profile[i].Label + "…")
+}
+
+func (a *App) setFlashLocked(text string) {
+	a.flash, a.flashUntil = text, time.Now().Add(5*time.Second)
+	time.AfterFunc(5*time.Second+50*time.Millisecond, func() { signal(a.redraw) })
+	signal(a.redraw)
+}
+
+func (a *App) setFlash(text string) {
+	a.mu.Lock()
+	a.setFlashLocked(text)
+	a.mu.Unlock()
+}
+
+// pasteFromClipboard inserts the system clipboard at the cursor. It runs off the UI lock.
+func (a *App) pasteFromClipboard() {
+	text, err := clip.Read()
+	if err != nil {
+		a.setFlash("Clipboard unavailable: use the terminal's own paste")
+		return
+	}
+	a.mu.Lock()
+	for _, r := range clip.Sanitize(text) {
+		a.insert(r)
+	}
+	a.mu.Unlock()
+	signal(a.redraw)
+}
+
+// takeCopy returns text waiting for the clipboard.
+func (a *App) takeCopy() (text, label string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	text, a.toCopy = a.toCopy, ""
+	if text != "" && a.profSel < len(a.profile) {
+		label = a.profile[a.profSel].Label
+	}
+	return text, label
+}
+
 func (a *App) chatIDs() []string {
-	ids := []string{"", metricsView}
+	ids := []string{"", metricsView, profileView}
 	for _, c := range a.contacts {
 		ids = append(ids, c.ID)
 	}

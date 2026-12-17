@@ -231,6 +231,15 @@ func (n *Node) SafetyNumber(identifier string) (string, bool, error) {
 	return safe.SafetyNumber(n.PeerID.String(), c.PeerID), count > 0, err
 }
 
+// Fingerprint is the short key code for a conversation with peerID and whether it was verified.
+// It also returns the same check as ten emoji.
+func (n *Node) Fingerprint(peerID string) (code, emoji string, verified bool) {
+	var count int
+	n.DB.QueryRow("SELECT COUNT(*) FROM verified WHERE peer_id = ?", peerID).Scan(&count)
+	me := n.PeerID.String()
+	return safe.Fingerprint(me, peerID), safe.EmojiFingerprint(me, peerID), count > 0
+}
+
 func (n *Node) SetVerified(identifier string, verified bool) error {
 	c, err := n.FindContact(identifier)
 	if err != nil {
@@ -243,6 +252,11 @@ func (n *Node) SetVerified(identifier string, verified bool) error {
 	}
 	if err != nil {
 		return err
+	}
+	if verified {
+		n.logTrust(c.PeerID, "marked as verified (safety number compared)")
+	} else {
+		n.logTrust(c.PeerID, "verification removed")
 	}
 	return n.save()
 }

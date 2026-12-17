@@ -42,6 +42,7 @@ const (
 	keyBottom  // scroll to the newest line
 	keyPrevChat
 	keyNextChat
+	keyPaste // Ctrl+V or Shift+Insert: paste from the system clipboard
 )
 
 type key struct {
@@ -62,13 +63,13 @@ var sequences = map[string]keyCode{
 	"[1;3A": keyHistoryBack, "[1;3B": keyHistoryForward, "[1;5A": keyPrevChat, "[1;5B": keyNextChat,
 	"[11~": keyHelp, "OP": keyHelp, "[1;5H": keyTop, "[1;5F": keyBottom,
 	"[1;5D": keyWordLeft, "[1;5C": keyWordRight, "[1;3D": keyWordLeft, "[1;3C": keyWordRight,
-	"[Z": keyBackTab, "[200~": keyPasteStart, "[201~": keyPasteEnd,
+	"[Z": keyBackTab, "[2;2~": keyPaste, "[200~": keyPasteStart, "[201~": keyPasteEnd,
 }
 
 var controls = map[byte]keyCode{
 	'\r': keyEnter, '\n': keyEnter, 0x7f: keyBackspace, 0x08: keyBackspace, '\t': keyTab,
 	0x03: keyQuit, 0x04: keyQuit, 0x15: keyClearLine, 0x17: keyDeleteWord, 0x0c: keyRedraw,
-	0x01: keyHome, 0x05: keyEnd, 0x0b: keyKillEnd, 0x10: keyHistoryBack, 0x0e: keyHistoryForward, // Ctrl+P, Ctrl+N
+	0x01: keyHome, 0x05: keyEnd, 0x0b: keyKillEnd, 0x16: keyPaste, 0x10: keyHistoryBack, 0x0e: keyHistoryForward, // Ctrl+P, Ctrl+N
 }
 
 // parseKeys decodes terminal input. rest holds an incomplete sequence for the next read.

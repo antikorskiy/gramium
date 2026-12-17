@@ -60,6 +60,7 @@ func (n *Node) layerConfig(proto protocol.ID, initiator, responder, remote peer.
 	return pq.Config{
 		Context: []byte(string(proto) + "|" + initiator.String() + "|" + responder.String()),
 		PSK:     psk,
+		PadTo:   n.Padding(),
 		Sign:    n.PrivKey.Sign,
 		Verify: func(msg, sig []byte) bool {
 			ok, err := public.Verify(msg, sig)

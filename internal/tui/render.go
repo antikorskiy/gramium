@@ -112,6 +112,32 @@ func (a *App) body(w, h int) []cell {
 		}
 		return lines
 	}
+	if a.current == profileView {
+		lines = append(lines, cell{style: gray, text: "↑/↓ choose · Enter or click copies the value · Alt+1: console"}, cell{})
+		a.profileStart, a.profileEnd = a.profileStart[:0], a.profileEnd[:0]
+		for i, f := range a.profile {
+			a.profileStart = append(a.profileStart, len(lines))
+			label, style := sanitize(f.Label), brightBlue
+			if i == a.profSel {
+				label, style = "▶ "+label, bold+brightCyan
+			}
+			lines = append(lines, cell{style: style, text: label})
+			for _, part := range wrapHard(sanitize(f.Value), w-2) {
+				lines = append(lines, cell{style: map[bool]string{true: inverse}[i == a.profSel], text: "  " + part})
+			}
+			a.profileEnd = append(a.profileEnd, len(lines))
+			lines = append(lines, cell{})
+		}
+		if len(a.profile) == 0 {
+			lines = []cell{{style: gray, text: "Loading…"}}
+		}
+		a.scroll = min(a.scroll, max(len(lines)-h, 0))
+		lines = lines[a.scroll:min(a.scroll+h, len(lines))]
+		for len(lines) < h {
+			lines = append(lines, cell{})
+		}
+		return lines
+	}
 	if a.current == "" {
 		for _, l := range a.log {
 			lines = append(lines, rows(l, w)...)
@@ -174,6 +200,9 @@ func (a *App) name(id string) string {
 	if id == metricsView {
 		return "Metrics"
 	}
+	if id == profileView {
+		return "Profile"
+	}
 	for _, c := range a.contacts {
 		if c.ID == id {
 			return c.Name
@@ -184,7 +213,7 @@ func (a *App) name(id string) string {
 
 // sideEntries are the rows of the sidebar: the console, the metrics and the chats.
 func (a *App) sideEntries() []Contact {
-	return append([]Contact{{Name: "Console"}, {ID: metricsView, Name: "Metrics"}}, a.contacts...)
+	return append([]Contact{{Name: "Console"}, {ID: metricsView, Name: "Metrics"}, {ID: profileView, Name: "Profile"}}, a.contacts...)
 }
 
 func (a *App) sidebar(w, h int) []string {
@@ -210,6 +239,8 @@ func (a *App) sidebar(w, h int) []string {
 			mark, style = "▸ ", bold+brightCyan
 		case c.ID == metricsView:
 			mark, style = "◆ ", bold+brightMagenta
+		case c.ID == profileView:
+			mark, style = "◈ ", bold+brightYellow
 		case c.Blocked:
 			mark, style = "✕ ", red
 		case c.Unknown:
@@ -242,6 +273,25 @@ func (a *App) render(w, h int) string {
 
 	var b strings.Builder
 	b.WriteString("\x1b[?25l\x1b[H")
+	if a.locked {
+		b.WriteString("\x1b[2J")
+		lines := []string{"Gramium is locked", "Press any key to unlock"}
+		if a.lockNote != "" {
+			lines = append(lines, a.lockNote)
+		}
+		if len(a.prompts) > 0 {
+			label := sanitize(a.prompts[0].label)
+			shown := strings.Repeat("*", len(a.input))
+			if !a.prompts[0].secret {
+				shown = string(a.input)
+			}
+			lines = append(lines, "", label+" "+sanitize(shown))
+		}
+		for i, l := range lines {
+			fmt.Fprintf(&b, "\x1b[%d;%dH%s", max(h/2-1, 1)+i, max((w-width(l))/2, 1), l)
+		}
+		return b.String()
+	}
 	if w < 30 || h < 8 {
 		b.WriteString("\x1b[2JWindow too small")
 		return b.String()
@@ -260,6 +310,17 @@ func (a *App) render(w, h int) string {
 	title := " Gramium"
 	if a.current != "" {
 		title += " › " + sanitize(a.name(a.current))
+		for _, c := range a.contacts {
+			if c.ID == a.current && c.Fingerprint != "" {
+				title += "   key " + sanitize(c.Fingerprint)
+				if c.Verified {
+					title += " ✓"
+				}
+				if c.Emoji != "" {
+					title += "  " + sanitize(c.Emoji)
+				}
+			}
+		}
 	}
 	b.WriteString(a.statusBar(title, a.status, w))
 
@@ -281,6 +342,10 @@ func (a *App) render(w, h int) string {
 	hint := " Tab/Alt+1-9: chats · Esc: console · ↑↓/PgUp/PgDn: scroll · Alt+↑↓: commands · F1: help · Ctrl+C: quit"
 	if a.current == metricsView {
 		hint = " ↑↓/PgUp/PgDn: scroll · updates every 2 s · Tab: chats"
+	} else if a.flash != "" && time.Now().Before(a.flashUntil) {
+		hint = " " + a.flash
+	} else if a.current == profileView {
+		hint = " ↑/↓ choose · Enter/click: copy · Ctrl+V pastes in the input line · Tab: chats"
 	} else if a.scroll > 0 {
 		hint = fmt.Sprintf(" ↑ %d lines below · PgDn or click here", a.scroll)
 	} else if a.busy {

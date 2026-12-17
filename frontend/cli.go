@@ -68,7 +68,12 @@ const helpText = `
     /delete <id|last>            delete one message on this device (ids: /history, /search)
     /clear                       delete the history of this chat on this device
     /timer [off|30s|5m|2h|7d]    disappearing messages in this chat
-    /safety [verified|unverify]  compare the safety number with your contact
+    /safety [verified|unverify|history]  compare the safety number; history shows what is recorded
+    /diag                        check the connection and explain problems
+    /lock [now|off|<minutes>]    lock the screen (default: after 15 minutes idle)
+    /forward <#number> <to>      forward a message (numbers are shown by /search)
+    /padding [1|4|16]            smallest record you send, in KiB (hides message sizes)
+    /privacy [minimal|normal]    hide client version and system from contacts
     /bell [on|off]               notification sound for new messages
     /mouse [on|off]              mouse in the terminal UI: click chats, wheel scrolls
     (in the console, name the contact first: /delete bob 5, /timer bob 1h)
@@ -84,7 +89,9 @@ const helpText = `
   OFFLINE DELIVERY
     /mailbox add|remove <contact>  let their node hold messages for you
     /mailbox serve on|off          hold messages for your contacts
+    /mailbox rotate                new sealing key now (also every 3 days)
     /mailbox list
+    /backup [file]                 encrypted backup; restore: gramium -restore <file>
 
   BOOTSTRAP
     /bootstrap list|add|remove [multiaddr]
@@ -436,7 +443,9 @@ func (c *cli) Contacts() ([]tui.Contact, error) {
 	}
 	for _, k := range contacts {
 		if k.PeerID != "" {
-			out = append(out, tui.Contact{ID: k.PeerID, Name: k.ShortLabel(), Unknown: k.Name == "", Blocked: k.Blocked})
+			fingerprint, emoji, verified := c.node.Fingerprint(k.PeerID)
+			out = append(out, tui.Contact{ID: k.PeerID, Name: k.ShortLabel(), Unknown: k.Name == "", Blocked: k.Blocked,
+				Fingerprint: fingerprint, Emoji: emoji, Verified: verified})
 		}
 	}
 	return out, nil
@@ -568,7 +577,11 @@ func RunCLI(opts options) int {
 	_, err := os.Stat(dbPath)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		password, err = c.create()
+		if opts.restore != "" {
+			password, err = c.restore(opts.restore)
+		} else {
+			password, err = c.create()
+		}
 	case err == nil:
 		var method int
 		if method, err = c.auth.LoadAuthMeta(); err == nil {
@@ -843,7 +856,7 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 	case "/lan", "/pex":
 		return false, c.discoveryCommand(cmd, args)
 
-	case "/search", "/delete", "/clear", "/timer", "/safety", "/bell", "/mouse":
+	case "/search", "/delete", "/clear", "/timer", "/safety", "/bell", "/mouse", "/padding", "/privacy", "/diag", "/lock", "/forward":
 		return false, c.historyCommand(cmd, rest, args)
 
 	case "/bootstrap":
@@ -1097,6 +1110,31 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 		}
 		c.println("[OK] Exported to", node.DecryptedExportPath())
 
+	case "/backup":
+		if len(args) > 1 {
+			return false, errors.New("usage: /backup [file]")
+		}
+		path := ""
+		if len(args) == 1 {
+			path = unquote(args[0])
+		}
+		c.println("[INFO] The backup holds all contacts, history and keys. It is protected by its own passphrase.")
+		c.println("[INFO] Keep that passphrase: without it the backup cannot be opened. Store the file away from this computer.")
+		password, err := c.currentPassword()
+		if err != nil {
+			return false, err
+		}
+		passphrase, err := c.newPassword("[BACKUP] New backup passphrase: ")
+		if err != nil {
+			return false, err
+		}
+		done, err := node.Backup(password, passphrase, path)
+		if err != nil {
+			return false, err
+		}
+		c.println("[OK] Backup written to", done)
+		c.println("[INFO] Restore on an empty data directory: gramium -restore <file>")
+
 	case "/purge":
 		answer, err := c.con.Ask("[WARNING] Delete contacts, history and keys forever? (y/N): ", false)
 		if err != nil || !strings.EqualFold(answer, "y") {
@@ -1123,6 +1161,24 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 		return false, errors.New("unknown command, type /help")
 	}
 	return false, nil
+}
+
+// restore creates the account from a backup and returns the password it is now protected with.
+func (c *cli) restore(path string) (string, error) {
+	c.println("[AUTH] Restoring from", path)
+	passphrase, err := c.con.Ask("[BACKUP] Backup passphrase: ", true)
+	if err != nil {
+		return "", err
+	}
+	password, err := c.newPassword("[AUTH] New master key for this computer: ")
+	if err != nil {
+		return "", err
+	}
+	if err := c.auth.RestoreBackup(unquote(path), passphrase, password); err != nil {
+		return "", err
+	}
+	c.println("[OK] Account restored. Sign in with the new master key.")
+	return password, nil
 }
 
 func (c *cli) currentPassword() (string, error) {
@@ -1324,7 +1380,7 @@ func (c *cli) warnNetwork() {
 }
 
 // commandNames are completed with Tab.
-var commandNames = []string{"/add", "/addr", "/bell", "/block", "/bootstrap", "/changepass", "/clear", "/decryptdb",
+var commandNames = []string{"/add", "/addr", "/backup", "/diag", "/forward", "/lock", "/padding", "/privacy", "/bell", "/block", "/bootstrap", "/changepass", "/clear", "/decryptdb",
 	"/delete", "/files", "/group", "/header", "/help", "/history", "/ip", "/key", "/lan", "/list", "/mailbox",
 	"/me", "/metrics", "/mouse", "/pex", "/ping", "/proxy", "/purge", "/qr", "/remove", "/search", "/send", "/sendfile",
 	"/setmeta", "/safety", "/status", "/switch", "/timer", "/unblock", "/verify", "/whois"}

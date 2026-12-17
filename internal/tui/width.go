@@ -77,3 +77,20 @@ func wrap(s string, w int) []string {
 		runes = runes[next:]
 	}
 }
+
+// wrapHard breaks text into pieces of at most w columns anywhere, for values without spaces.
+func wrapHard(s string, w int) []string {
+	var out []string
+	var line []rune
+	cols := 0
+	for _, r := range s {
+		rw := runeWidth(r)
+		if cols+rw > w && len(line) > 0 {
+			out = append(out, string(line))
+			line, cols = nil, 0
+		}
+		line = append(line, r)
+		cols += rw
+	}
+	return append(out, string(line))
+}

@@ -2,10 +2,13 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"gramium/core"
+	"gramium/internal/diag"
 	"gramium/internal/tui"
 )
 
@@ -170,4 +173,69 @@ func (c *cli) discoveryCommand(cmd string, args []string) error {
 		return usage(cmd + " [on|off]")
 	}
 	return nil
+}
+
+// Diagnose runs the connection checks on the current state.
+func (c *cli) Diagnose() []diag.Finding {
+	m := c.node.Metrics()
+	s := m.Status
+	snap := diag.Snapshot{
+		Proxied: m.Proxied, Anonymity: s.Mode == core.ModeAnonymity, Reachability: m.Reachability,
+		BootstrapOK: s.BootstrapOK, BootstrapFailed: s.BootstrapFailed, RoutingTable: s.RoutingTable,
+		Peers: len(m.Peers), Listen: len(m.Listen), Mailboxes: len(c.node.Mailboxes()),
+		MailboxServing: c.node.MailServe(), Queued: m.Queued, Failed: m.Failed, LANPeers: m.LANPeers, PublicDHT: s.PublicDHT,
+	}
+	for _, p := range m.Peers {
+		if p.Relayed {
+			snap.RelayedPeers++
+		}
+	}
+	return diag.Check(snap)
+}
+
+// LockAfter and Unlock make the screen lock work (tui.Locker).
+func (c *cli) LockAfter() time.Duration { return c.node.LockAfter() }
+
+func (c *cli) Unlock(con tui.Console) error {
+	method, err := c.auth.LoadAuthMeta()
+	if err != nil {
+		return err
+	}
+	password, _, err := c.credentials(method)
+	if err != nil {
+		return err
+	}
+	return c.auth.VerifyPassword(password)
+}
+
+// Profile implements the optional tui profile source: everything worth copying.
+func (c *cli) Profile() []tui.Field {
+	s := c.node.GetStatus()
+	var out []tui.Field
+	add := func(label, value string) {
+		if value = clean(value); value != "" {
+			out = append(out, tui.Field{Label: label, Value: value})
+		}
+	}
+	plain, packed, err := core.IDForms(s.PeerID)
+	if err != nil {
+		plain, packed = s.PeerID, ""
+	}
+	add("Peer ID (full, 52 characters)", plain)
+	add("Peer ID (short, 43 characters, same key)", packed)
+	for _, a := range c.node.Addrs() {
+		add("Address", a)
+	}
+	add("Version", version)
+	add("Mode", s.Mode)
+	add("Data directory", filepath.Dir(c.node.Cfg.DBPath))
+	for _, m := range c.node.Mailboxes() {
+		name := m.Name
+		if name == "" {
+			name = m.PeerID
+		}
+		add("Mailbox", name)
+	}
+	add("Contacts", fmt.Sprint(s.ContactsCount))
+	return out
 }

@@ -40,6 +40,10 @@ type Config struct {
 	Verify func(msg, sig []byte) bool
 	// PSK is an optional secret that both users exchanged in advance.
 	PSK []byte
+	// PadTo is the smallest record size (bytes of plaintext) this side sends. Larger values hide
+	// message sizes better and cost bandwidth. The receiver accepts any size, so the two
+	// sides need not agree. Zero means one block.
+	PadTo int
 }
 
 var errAuth = errors.New("second layer: authentication failed (different shared keys, or interception)")
@@ -63,6 +67,7 @@ type Conn struct {
 	send      direction
 	recv      direction
 	plaintext []byte
+	padTo     int
 }
 
 // Client starts the exchange.
@@ -175,7 +180,7 @@ func newConn(rw io.ReadWriter, cfg Config, hello, reply, pqSecret, ecSecret []by
 			return nil, nil, err
 		}
 	}
-	c := &Conn{rw: rw, send: direction{aead: aeads[0]}, recv: direction{aead: aeads[1]}}
+	c := &Conn{rw: rw, send: direction{aead: aeads[0]}, recv: direction{aead: aeads[1]}, padTo: min(max(cfg.PadTo, block), maxRecord)}
 	if !client {
 		c.send, c.recv = c.recv, c.send
 	}
@@ -219,7 +224,11 @@ func (c *Conn) Write(p []byte) (int, error) {
 	written := 0
 	for len(p) > 0 {
 		chunk := p[:min(len(p), maxData)]
-		plain := make([]byte, (len(chunk)+2+block-1)/block*block)
+		size := (len(chunk) + 2 + block - 1) / block * block
+		if pad := (c.padTo + block - 1) / block * block; pad > size {
+			size = min(pad, maxRecord)
+		}
+		plain := make([]byte, size)
 		binary.BigEndian.PutUint16(plain, uint16(len(chunk)))
 		copy(plain[2:], chunk)
 		sealed := c.send.aead.Seal(make([]byte, 4), c.send.nonce(), plain, nil)

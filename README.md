@@ -128,6 +128,11 @@ Keyboard only is enough: Tab/Shift+Tab or Ctrl+↑/↓ switch chats, Alt+1..9 ju
 Alt+↑/↓ (or Ctrl+P/N) browse earlier commands, then ↑/↓ continue; PgUp/PgDn/↑/↓ scroll, Home/End on an empty line jump to the oldest/newest,
 F1 shows help, Ctrl+K/U/W delete to end/start/word, Ctrl+←/→ or Alt+B/F move by word. The login prompts use the same editing keys.
 
+The **Profile** window (third entry in the sidebar, Alt+3) lists your Peer ID (full 52-character form first, then the short 43-character form), addresses, version, mode, data directory, mailboxes and contact count.
+Select a field with ↑/↓ and press Enter, or click it, to copy it. Copying uses OSC 52 (most modern terminals) plus the system clipboard tool when present
+(PowerShell on Windows, pbcopy, wl-copy, xclip, xsel, termux). Paste with Ctrl+V or Shift+Insert, or the terminal's own paste (bracketed paste is supported);
+line breaks become spaces. If your terminal does not forward the mouse paste, hold Shift while selecting.
+
 Tab completes commands (after `/`), contact names and `#groups`. Scrolling to the top of a chat loads older messages.
 
 A peer ID has two forms, both accepted everywhere: the usual one (52 characters) and a packed one (43 characters, the public key in base64url).
@@ -161,7 +166,15 @@ In a chat, a line without `/` is sent as a message. A line starting with `/` is 
 | `/sendfile <name\|#group> <path>` | Send a file |
 | `/files [open <name>]` | Received files (stored encrypted) |
 | `/group create\|list\|invite\|join\|add\|remove\|role\|rename\|edit\|del\|info\|leave` | Group chats |
-| `/mailbox add\|remove\|serve\|list` | Offline delivery |
+| `/mailbox add\|remove\|serve\|rotate\|list` | Offline delivery; `rotate` starts a new sealing key now (it also rotates every 3 days) |
+| `/diag` | Checks the connection (peers, bootstrap, reachability, relays, mailboxes) and explains problems |
+| `/lock [now\|off\|<minutes>]` | Locks the screen; it also locks after 15 minutes without input (asks for your login secret) |
+| `/forward <#number> <to>` | Forward a message; numbers come from `/search` |
+| `/search <text> [from:me\|from:them] [since:YYYY-MM-DD] [before:YYYY-MM-DD]` | Search with filters |
+| `/padding [1\|4\|16]` | Smallest record you send, in KiB: hides message sizes, costs bandwidth |
+| `/privacy [minimal\|normal]` | `minimal` hides client version and system from contacts |
+| `/safety <contact> history` | Local record: verification, name changes of the contact |
+| `/backup [file]` | Encrypted backup protected by its own passphrase; restore with `gramium -restore <file>` |
 | `/bell on\|off` | Sound for new messages |
 | `/decryptdb` | Export an **unencrypted** database, including the private key |
 | `/purge` | Delete all data |

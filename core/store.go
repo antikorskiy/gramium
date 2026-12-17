@@ -167,6 +167,7 @@ func migrate(db *sql.DB) error {
 		"message_ttl (message_id INTEGER PRIMARY KEY, expires_at INTEGER NOT NULL)",
 		"contact_timers (contact_id INTEGER PRIMARY KEY, seconds INTEGER NOT NULL)",
 		"verified (peer_id TEXT PRIMARY KEY)",
+		"trust_log (id INTEGER PRIMARY KEY AUTOINCREMENT, peer_id TEXT NOT NULL, at INTEGER NOT NULL, event TEXT NOT NULL)",
 		"group_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, gid TEXT NOT NULL, id TEXT NOT NULL, body BLOB NOT NULL, sig BLOB NOT NULL, UNIQUE (gid, id))",
 		"group_local (gid TEXT PRIMARY KEY, hidden INTEGER NOT NULL, leaving INTEGER NOT NULL)",
 		"group_invites (hash BLOB PRIMARY KEY, gid TEXT NOT NULL, expires INTEGER NOT NULL)",
@@ -545,6 +546,7 @@ func (n *Node) ensureContact(peerID string, limitUnknown bool) (Contact, error) 
 
 // updateContactMeta stores what the peer says about itself. It never touches local_name.
 func (n *Node) updateContactMeta(contactID int64, m *PeerMeta) error {
+	n.noteIdentityChange(contactID, m)
 	var features []string
 	for i := 0; i < len(m.Features) && i < 16; i++ {
 		features = append(features, safe.Text(m.Features[i], 32))

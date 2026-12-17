@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -20,6 +21,9 @@ func (f *fake) Contacts() ([]Contact, error) {
 }
 func (f *fake) History(string) ([]Message, error) {
 	return []Message{{Text: "hi \x1b]0;evil\x07 there", Time: time.Unix(0, 0)}}, nil
+}
+func (f *fake) Profile() []Field {
+	return []Field{{"Peer ID", "12D3KooWabc"}, {"Address", "/ip4/1.2.3.4/tcp/4001/p2p/" + strings.Repeat("Q", 120)}}
 }
 func (f *fake) Status() []string { return []string{"speed", "0 peers"} }
 func (f *fake) Metrics() []Line {
@@ -96,7 +100,7 @@ func TestSendAndSanitize(t *testing.T) {
 	f := &fake{}
 	a := New(f, true)
 	a.load()
-	press(a, "\t\t") // Console -> Metrics -> first contact
+	press(a, "\t\t\t") // Console -> Metrics -> Profile -> first contact
 	a.load()
 	press(a, "привет\r")
 	wait(t, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.sent) == 1 })
@@ -165,7 +169,7 @@ func TestRunQuits(t *testing.T) {
 func TestCommandKeepsChatAndShowsFullID(t *testing.T) {
 	a := New(&fake{}, false)
 	a.load()
-	press(a, "\t\t") // Console -> Metrics -> first contact
+	press(a, "\t\t\t") // Console -> Metrics -> Profile -> first contact
 	a.load()
 	press(a, "/who\r")
 	wait(t, func() bool { return strings.Contains(a.render(100, 30), "current=p1") })
@@ -319,8 +323,8 @@ func TestMouse(t *testing.T) {
 	a := New(&fake{}, false)
 	a.contacts = []Contact{{ID: "p1", Name: "bob"}, {ID: "p2", Name: "carol"}}
 	a.render(100, 30)
-	// Rows: 2 console, 3 metrics, 4 bob, 5 carol.
-	a.mouseEvent(key{code: keyMouse, btn: 0, x: 3, y: 5, press: true})
+	// Rows: 2 console, 3 metrics, 4 profile, 5 bob, 6 carol.
+	a.mouseEvent(key{code: keyMouse, btn: 0, x: 3, y: 6, press: true})
 	if a.current != "p2" {
 		t.Fatal(a.current)
 	}
@@ -359,8 +363,8 @@ func TestKeyboardControl(t *testing.T) {
 		t.Fatal(string(a.input))
 	}
 	a.input, a.cursor, a.histPos = nil, 0, 2
-	press(a, "\x1b3")
-	if a.current != "p1" { // console, metrics, bob
+	press(a, "\x1b4")
+	if a.current != "p1" { // console, metrics, profile, bob
 		t.Fatal(a.current)
 	}
 	a.unread["p2"] = 2
@@ -392,5 +396,135 @@ func TestReadLineEditing(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "пар") {
 		t.Fatal("secret printed")
+	}
+}
+
+func TestProfileCopy(t *testing.T) {
+	a := New(&fake{}, false)
+	a.load()
+	press(a, "\x1b3") // Profile
+	a.load()
+	out := a.render(80, 24)
+	if !strings.Contains(out, "Peer ID") || !strings.Contains(out, "Address") {
+		t.Fatal(out)
+	}
+	press(a, "\r") // copies selected field
+	a.mu.Lock()
+	got := a.toCopy
+	a.mu.Unlock()
+	if got != "12D3KooWabc" {
+		t.Fatalf("%q", got)
+	}
+	a.mu.Lock()
+	a.toCopy = ""
+	a.mu.Unlock()
+	press(a, "\x1b[B\r")
+	a.mu.Lock()
+	got = a.toCopy
+	a.mu.Unlock()
+	if !strings.HasPrefix(got, "/ip4/1.2.3.4") || len(got) < 120 {
+		t.Fatalf("%q", got)
+	}
+	// A click on the first field copies it too.
+	a.mu.Lock()
+	a.toCopy = ""
+	a.mu.Unlock()
+	a.render(80, 24)
+	a.mouseEvent(key{code: keyMouse, btn: 0, x: 40, y: a.profileStart[0] + 2, press: true})
+	a.mu.Lock()
+	got = a.toCopy
+	a.mu.Unlock()
+	if got != "12D3KooWabc" {
+		t.Fatalf("click: %q", got)
+	}
+}
+
+func TestWrapHard(t *testing.T) {
+	for _, l := range wrapHard(strings.Repeat("漢a", 30), 7) {
+		if width(l) > 7 {
+			t.Fatal(l)
+		}
+	}
+	if got := wrapHard("", 5); len(got) != 1 {
+		t.Fatal(got)
+	}
+}
+
+func TestPasteBracketed(t *testing.T) {
+	a := New(&fake{}, false)
+	press(a, "\x1b[200~one\ttwo\r\nthree\x1b[201~")
+	if string(a.input) != "one two three" && string(a.input) != "one two  three" {
+		t.Fatalf("%q", string(a.input))
+	}
+}
+
+type lockFake struct {
+	fake
+	after   time.Duration
+	allowed chan struct{}
+}
+
+func (l *lockFake) LockAfter() time.Duration { return l.after }
+func (l *lockFake) Unlock(c Console) error {
+	pw, err := c.Ask("Password: ", true)
+	if err != nil {
+		return err
+	}
+	if pw != "secret" {
+		return errors.New("wrong password")
+	}
+	return nil
+}
+
+func TestPrivacyLock(t *testing.T) {
+	f := &lockFake{after: time.Minute}
+	a := New(f, false)
+	a.load()
+	a.checkLock()
+	a.mu.Lock()
+	if a.locked {
+		t.Fatal("locked too early")
+	}
+	a.lastInput = time.Now().Add(-2 * time.Minute)
+	a.mu.Unlock()
+	a.checkLock()
+	out := a.render(80, 24)
+	if !strings.Contains(out, "locked") || strings.Contains(out, "bob") {
+		t.Fatal(out)
+	}
+	press(a, "x") // starts the unlock prompt
+	wait(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return len(a.prompts) == 1 })
+	press(a, "bad\r")
+	wait(t, func() bool { return strings.Contains(a.render(80, 24), "wrong password") })
+	a.mu.Lock()
+	if !a.locked {
+		t.Fatal("unlocked by a wrong password")
+	}
+	a.mu.Unlock()
+	press(a, "x")
+	wait(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return len(a.prompts) == 1 })
+	press(a, "secret\r")
+	wait(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return !a.locked })
+}
+
+func TestFingerprintInTitle(t *testing.T) {
+	a := New(&fake{}, false)
+	a.contacts = []Contact{{ID: "p1", Name: "bob", Fingerprint: "ABCD-EFGH-JKMN", Verified: true}}
+	a.current = "p1"
+	out := a.render(100, 24)
+	if !strings.Contains(out, "key ABCD-EFGH-JKMN ✓") {
+		t.Fatal(out)
+	}
+}
+
+func TestEmojiInTitle(t *testing.T) {
+	a := New(&fake{}, false)
+	a.contacts = []Contact{{ID: "p1", Name: "bob", Fingerprint: "ABCD-EFGH-JKMN", Emoji: "🐶🐱🦊🔑"}}
+	a.current = "p1"
+	if out := a.render(100, 24); !strings.Contains(out, "🐶🐱🦊🔑") {
+		t.Fatal(out)
+	}
+	if width("🐶") != 2 {
+		t.Fatal(width("🐶"))
 	}
 }

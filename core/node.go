@@ -122,6 +122,7 @@ type Node struct {
 	started   time.Time
 
 	metaMu sync.RWMutex
+	mailMu sync.Mutex // guards the sealing key ring
 	myMeta PeerMeta
 
 	bootstrapMutex  sync.Mutex
@@ -764,8 +765,12 @@ func (n *Node) RemoveBootstrapPeer(addr string) error {
 
 func (n *Node) myMetaCopy() PeerMeta {
 	n.metaMu.RLock()
-	defer n.metaMu.RUnlock()
-	return n.myMeta
+	meta := n.myMeta
+	n.metaMu.RUnlock()
+	if n.MinimalMeta() {
+		meta.ClientName, meta.ClientVersion, meta.ClientOS = "gramium", "", ""
+	}
+	return meta
 }
 
 func (n *Node) GetMyMeta() *PeerMeta {
