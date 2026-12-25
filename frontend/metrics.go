@@ -205,7 +205,13 @@ func (c *cli) Unlock(con tui.Console) error {
 	if err != nil {
 		return err
 	}
-	return c.auth.VerifyPassword(password)
+	err = c.auth.VerifyPassword(password)
+	if c.auth.Wiped() { // the kill password: leave, as if the password were wrong
+		if app := c.app.Load(); app != nil {
+			app.Close()
+		}
+	}
+	return err
 }
 
 // Profile implements the optional tui profile source: everything worth copying.
@@ -222,7 +228,7 @@ func (c *cli) Profile() []tui.Field {
 		plain, packed = s.PeerID, ""
 	}
 	add("Peer ID (full, 52 characters)", plain)
-	add("Peer ID (short, 43 characters, same key)", packed)
+	add("Peer ID (short, 40 characters, same key)", packed)
 	for _, a := range c.node.Addrs() {
 		add("Address", a)
 	}

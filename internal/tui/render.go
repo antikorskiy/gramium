@@ -248,10 +248,16 @@ func (a *App) sidebar(w, h int) []string {
 		case c.Group:
 			mark = "# "
 		}
+		if c.Pinned && c.ID != "" && !c.Blocked {
+			mark = "★ "
+		}
 		label := mark + sanitize(c.Name)
 		badge := ""
+		if a.drafts[c.ID] != "" && c.ID != a.current && c.ID != "" {
+			badge = " ✎"
+		}
 		if n := a.unread[c.ID]; c.ID != "" && n > 0 {
-			badge = fmt.Sprintf(" %d", n)
+			badge += fmt.Sprintf(" %d", n)
 		}
 		row := fit(label, w-width(badge))
 		if i == selected {

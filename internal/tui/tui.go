@@ -37,6 +37,7 @@ type Contact struct {
 	// Fingerprint is the short key code both sides see; Verified means the user checked it.
 	Fingerprint string
 	Emoji       string
+	Pinned      bool
 	Verified    bool
 }
 
@@ -83,6 +84,17 @@ type Backend interface {
 	Metrics() []Line
 	Send(id, text string) error // must not wait for delivery
 	Command(line string, c Console) (quit bool, err error)
+}
+
+// Drafter is an optional part of Backend: unsent text survives switching chats and restarts.
+type Drafter interface {
+	Drafts() map[string]string
+	SetDraft(id, text string)
+}
+
+// Pinner is an optional part of Backend: pinned chats stay at the top of the list.
+type Pinner interface {
+	SetPinned(id string, on bool) error
 }
 
 // Locker is an optional part of Backend: the screen locks after inactivity and
@@ -133,6 +145,9 @@ type App struct {
 	scroll       int
 	profile      []Field
 	locked       bool
+	drafts       map[string]string
+	draftsDirty  map[string]bool
+	draftsLoaded bool
 	unlocking    bool
 	lockNote     string
 	lastInput    time.Time
@@ -289,6 +304,14 @@ func (a *App) Ask(label string, secret bool) (string, error) {
 	}
 }
 
+// Open shows a chat.
+func (a *App) Open(id string) {
+	a.mu.Lock()
+	a.open(id)
+	a.mu.Unlock()
+	signal(a.redraw)
+}
+
 // Incoming tells the UI that the history of a contact changed.
 func (a *App) Incoming(id string, isNew bool) {
 	a.mu.Lock()
@@ -344,8 +367,26 @@ func (a *App) load() {
 		profile = p.Profile()
 	}
 	status := a.backend.Status()
+	var stored map[string]string
+	a.mu.Lock()
+	needDrafts := !a.draftsLoaded
+	a.mu.Unlock()
+	if d, ok := a.backend.(Drafter); ok && needDrafts {
+		stored = d.Drafts()
+	}
 
 	a.mu.Lock()
+	if needDrafts && !a.draftsLoaded {
+		a.draftsLoaded = true
+		if a.drafts == nil {
+			a.drafts, a.draftsDirty = map[string]string{}, map[string]bool{}
+		}
+		for id, text := range stored {
+			if _, mine := a.drafts[id]; !mine {
+				a.drafts[id] = text
+			}
+		}
+	}
 	a.status = status
 	if err == nil {
 		a.contacts = contacts
@@ -372,6 +413,7 @@ func (a *App) Run(in io.Reader, out io.Writer, size func() (int, int, error)) er
 	defer io.WriteString(out, "\x1b[0m\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1007l\x1b[?1049l\x1b[?25h")
 	mouseOn := false
 	defer a.Close()
+	defer a.flushDrafts()
 
 	chunks := make(chan []byte)
 	go func() {
@@ -398,6 +440,7 @@ func (a *App) Run(in io.Reader, out io.Writer, size func() (int, int, error)) er
 		for {
 			a.load()
 			a.checkLock()
+			a.flushDrafts()
 			select {
 			case <-a.done:
 				return
@@ -481,7 +524,9 @@ func (a *App) Run(in io.Reader, out io.Writer, size func() (int, int, error)) er
 func (a *App) handle(k key) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.dispatch(k)
+	quit := a.dispatch(k)
+	a.syncDraft()
+	return quit
 }
 
 // dispatch is handle with the lock held.
@@ -632,6 +677,20 @@ func (a *App) dispatch(k key) bool {
 		// Alt+1 is the console, Alt+2 the metrics, then the chats.
 		if ids := a.chatIDs(); int(k.r-'1') < len(ids) {
 			a.open(ids[k.r-'1'])
+		}
+	case keyPin:
+		if p, ok := a.backend.(Pinner); ok && a.current != "" && a.current != metricsView && a.current != profileView {
+			id, on := a.current, true
+			for _, c := range a.contacts {
+				if c.ID == id {
+					on = !c.Pinned
+				}
+			}
+			go func() {
+				if err := p.SetPinned(id, on); err == nil {
+					signal(a.refresh)
+				}
+			}()
 		}
 	case keyUnread:
 		ids := a.chatIDs()
@@ -801,7 +860,53 @@ func (a *App) cancelPrompt() {
 	a.input, a.cursor = nil, 0
 }
 
+// syncDraft remembers the typed text as the draft of the current chat.
+func (a *App) syncDraft() {
+	if len(a.prompts) > 0 || a.locked || a.backend == nil {
+		return
+	}
+	text := string(a.input)
+	if a.drafts[a.current] == text {
+		return
+	}
+	if a.drafts == nil {
+		a.drafts, a.draftsDirty = map[string]string{}, map[string]bool{}
+	}
+	if text == "" {
+		delete(a.drafts, a.current)
+	} else {
+		a.drafts[a.current] = text
+	}
+	a.draftsDirty[a.current] = true
+}
+
+// flushDrafts hands changed drafts to the backend. Commands are never stored: a line
+// that starts with a slash may hold something private.
+func (a *App) flushDrafts() {
+	d, ok := a.backend.(Drafter)
+	a.mu.Lock()
+	pending := map[string]string{}
+	for id := range a.draftsDirty {
+		pending[id] = a.drafts[id]
+	}
+	a.draftsDirty = map[string]bool{}
+	a.mu.Unlock()
+	if !ok {
+		return
+	}
+	for id, text := range pending {
+		if id == "" || id == metricsView || id == profileView || strings.HasPrefix(text, "/") {
+			text = ""
+		}
+		d.SetDraft(id, text)
+	}
+}
+
 func (a *App) open(id string) {
+	a.syncDraft()
+	if id != a.current {
+		a.input, a.cursor = []rune(a.drafts[id]), len([]rune(a.drafts[id]))
+	}
 	a.current, a.messages, a.metrics, a.scroll = id, nil, nil, 0
 	a.openedAt = time.Now()
 	delete(a.unread, id)

@@ -51,3 +51,52 @@ func FuzzDecode(f *testing.F) {
 		UnpackID(s)
 	})
 }
+
+func TestZ85(t *testing.T) {
+	// Test vector from ZeroMQ RFC 32.
+	got, err := z85Encode([]byte{0x86, 0x4F, 0xD2, 0x6F, 0xB5, 0x59, 0xF7, 0x5B})
+	if err != nil || got != "HelloWorld" {
+		t.Fatal(got, err)
+	}
+	back, err := z85Decode("HelloWorld")
+	if err != nil || !bytes.Equal(back, []byte{0x86, 0x4F, 0xD2, 0x6F, 0xB5, 0x59, 0xF7, 0x5B}) {
+		t.Fatal(back, err)
+	}
+	for i := 0; i < 500; i++ {
+		id := append([]byte(ed25519Head), make([]byte, 32)...)
+		rand.Read(id[len(ed25519Head):])
+		s := ShortID(id)
+		if len(s) != ShortLen {
+			t.Fatal(len(s))
+		}
+		raw, err := UnpackID(s)
+		if err != nil || !bytes.Equal(raw, id) {
+			t.Fatal(s, err)
+		}
+		// The older form still works.
+		if raw, err := UnpackID(PackID(id)); err != nil || !bytes.Equal(raw, id) {
+			t.Fatal(err)
+		}
+	}
+	for _, bad := range []string{"", "HelloWorl", "Hello World", "#####", "########################################", "0000000000000000000000000000000000000 \"0"} {
+		if _, err := UnpackID(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func FuzzZ85(f *testing.F) {
+	f.Add("HelloWorld")
+	f.Add(ShortID(append([]byte(ed25519Head), random(32)...)))
+	f.Fuzz(func(t *testing.T, s string) {
+		raw, err := z85Decode(s)
+		if err != nil {
+			return
+		}
+		again, err := z85Encode(raw)
+		if err != nil || again != s {
+			t.Fatalf("not canonical: %q -> %q", s, again)
+		}
+		UnpackID(s)
+	})
+}

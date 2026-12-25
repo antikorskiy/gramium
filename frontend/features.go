@@ -110,6 +110,65 @@ const groupUsage = `/group create <name> [contact]... | list | join <link>
   /group edit <group> <id> <text> | del <group> <id>
   In a group chat <group> is left out.`
 
+// channel handles /channel: create, welcome and list; everything else is a /group command.
+func (c *cli) channel(rest string) error {
+	sub, tail := cut(rest)
+	switch sub {
+	case "create":
+		args := strings.Fields(tail)
+		if len(args) == 0 {
+			return usage(channelUsage)
+		}
+		g, err := c.node.CreateChannel(args[0], args[1:])
+		if err != nil {
+			return err
+		}
+		c.println("[OK] Created channel #" + clean(g.Name) + ". You are the owner; add editors with /group role, subscribers with /group invite.")
+		return nil
+	case "list":
+		groups, err := c.node.Groups()
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, g := range groups {
+			if g.Channel {
+				found = true
+				c.printf("  #%s  id %s  (%d subscribers, you: %s)\n", clean(g.Name), g.ID[:12], len(g.Members), g.Role)
+			}
+		}
+		if !found {
+			c.println("[INFO] No channels")
+		}
+		return nil
+	case "welcome":
+		ref, text := "", tail
+		if cur := c.con.Current(); strings.HasPrefix(cur, "#") && !strings.HasPrefix(tail, "#") {
+			ref = cur
+		} else {
+			ref, text = cut(tail)
+		}
+		if ref == "" {
+			return usage(channelUsage)
+		}
+		if text == "off" {
+			text = ""
+		}
+		if err := c.node.SetWelcome(ref, unquote(text)); err != nil {
+			return err
+		}
+		c.println("[OK] Welcome text updated")
+		return nil
+	case "", "help":
+		return usage(channelUsage)
+	}
+	return c.group(rest) // info, invite, join, add, remove, role, rename, edit, del, leave
+}
+
+const channelUsage = `/channel create <name> [contact...] | list | welcome [#channel] <text|off>
+  other: /channel info|invite|join|add|remove|role|rename|edit|del|leave work as /group does
+  roles: member = subscriber (reads), moderator = editor (posts, deletes), admin (also manages subscribers)`
+
 func (c *cli) group(rest string) error {
 	node := c.node
 	sub, rest := cut(rest)
@@ -124,7 +183,11 @@ func (c *cli) group(rest string) error {
 			c.println("[INFO] No groups")
 		}
 		for _, g := range groups {
-			c.printf("  #%s  id %s  (%d members, you: %s)\n", clean(g.Name), g.ID[:12], len(g.Members), g.Role)
+			kind := ""
+			if g.Channel {
+				kind = "channel, "
+			}
+			c.printf("  #%s  id %s  (%s%d members, you: %s)\n", clean(g.Name), g.ID[:12], kind, len(g.Members), g.Role)
 		}
 		return nil
 	case "create":
@@ -169,6 +232,12 @@ func (c *cli) group(rest string) error {
 			return err
 		}
 		c.println("#"+clean(g.Name), "id", g.ID)
+		if g.Channel {
+			c.println("[INFO] Channel: moderators, admins and the creator post; everyone else reads")
+		}
+		if g.Welcome != "" {
+			c.println("Welcome:", clean(g.Welcome))
+		}
 		for _, m := range g.Members {
 			c.printf("  %s  %s, %s\n", m.PeerID, clean(m.Name), m.Role)
 		}

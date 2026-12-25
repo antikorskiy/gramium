@@ -528,3 +528,109 @@ func TestEmojiInTitle(t *testing.T) {
 		t.Fatal(width("🐶"))
 	}
 }
+
+type draftFake struct {
+	fake
+	dmu    sync.Mutex
+	stored map[string]string
+	pinned map[string]bool
+}
+
+func (d *draftFake) Drafts() map[string]string {
+	d.dmu.Lock()
+	defer d.dmu.Unlock()
+	out := map[string]string{}
+	for k, v := range d.stored {
+		out[k] = v
+	}
+	return out
+}
+func (d *draftFake) SetDraft(id, text string) {
+	d.dmu.Lock()
+	defer d.dmu.Unlock()
+	if text == "" {
+		delete(d.stored, id)
+	} else {
+		d.stored[id] = text
+	}
+}
+func (d *draftFake) SetPinned(id string, on bool) error {
+	d.dmu.Lock()
+	defer d.dmu.Unlock()
+	d.pinned[id] = on
+	return nil
+}
+
+func TestDrafts(t *testing.T) {
+	d := &draftFake{stored: map[string]string{"p2": "from last run"}, pinned: map[string]bool{}}
+	a := New(d, false)
+	a.load()
+	press(a, "\t\t\t") // console -> metrics -> profile -> alice
+	if a.current != "p1" {
+		t.Fatal(a.current)
+	}
+	press(a, "unfinished")
+	press(a, "\t") // next chat: bob's stored draft appears, alice's text is kept aside
+	if a.current != "p2" || string(a.input) != "from last run" {
+		t.Fatalf("%q %q", a.current, string(a.input))
+	}
+	if out := a.render(100, 24); !strings.Contains(out, "✎") {
+		t.Fatal("no draft mark for the other chat")
+	}
+	a.flushDrafts()
+	d.dmu.Lock()
+	got := d.stored["p1"]
+	d.dmu.Unlock()
+	if got != "unfinished" {
+		t.Fatalf("not stored: %q", got)
+	}
+	press(a, "\x1b[Z") // back to alice (Shift+Tab goes to the previous chat)
+	if a.current != "p1" || string(a.input) != "unfinished" {
+		t.Fatalf("%q %q", a.current, string(a.input))
+	}
+	// Sending clears the draft.
+	press(a, "\r")
+	a.flushDrafts()
+	d.dmu.Lock()
+	_, still := d.stored["p1"]
+	d.dmu.Unlock()
+	if still || a.drafts["p1"] != "" {
+		t.Fatal("draft survived sending")
+	}
+	// A command is kept in memory only.
+	press(a, "/passwd secret")
+	press(a, "\t")
+	a.flushDrafts()
+	d.dmu.Lock()
+	_, leaked := d.stored["p1"]
+	d.dmu.Unlock()
+	if leaked {
+		t.Fatal("command stored as a draft")
+	}
+}
+
+func TestPinKeyAndOrder(t *testing.T) {
+	d := &draftFake{stored: map[string]string{}, pinned: map[string]bool{}}
+	a := New(d, false)
+	a.load()
+	press(a, "\t\t\t")
+	press(a, "\x1bp")
+	wait(t, func() bool { d.dmu.Lock(); defer d.dmu.Unlock(); return d.pinned["p1"] })
+
+	list := PinFirst([]Contact{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "d"}}, []string{"d", "b"})
+	got := ""
+	for _, c := range list {
+		got += c.ID
+		if c.Pinned != (c.ID == "d" || c.ID == "b") {
+			t.Fatal("flag", c)
+		}
+	}
+	if got != "dbac" {
+		t.Fatal(got)
+	}
+	a.contacts = []Contact{{ID: "p1", Name: "alice", Pinned: true}}
+	a.current = ""
+	if out := a.render(100, 24); !strings.Contains(out, "★ alice") {
+		t.Fatal(out)
+	}
+}

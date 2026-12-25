@@ -167,6 +167,8 @@ func migrate(db *sql.DB) error {
 		"message_ttl (message_id INTEGER PRIMARY KEY, expires_at INTEGER NOT NULL)",
 		"contact_timers (contact_id INTEGER PRIMARY KEY, seconds INTEGER NOT NULL)",
 		"verified (peer_id TEXT PRIMARY KEY)",
+		"pinned (key TEXT PRIMARY KEY, pos INTEGER NOT NULL)",
+		"drafts (key TEXT PRIMARY KEY, text TEXT NOT NULL)",
 		"trust_log (id INTEGER PRIMARY KEY AUTOINCREMENT, peer_id TEXT NOT NULL, at INTEGER NOT NULL, event TEXT NOT NULL)",
 		"group_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, gid TEXT NOT NULL, id TEXT NOT NULL, body BLOB NOT NULL, sig BLOB NOT NULL, UNIQUE (gid, id))",
 		"group_local (gid TEXT PRIMARY KEY, hidden INTEGER NOT NULL, leaving INTEGER NOT NULL)",
@@ -174,6 +176,7 @@ func migrate(db *sql.DB) error {
 		"group_invite_keys (hash BLOB PRIMARY KEY, key BLOB NOT NULL)",
 		"contact_mail (contact_id INTEGER PRIMARY KEY, seal_key BLOB NOT NULL, boxes TEXT NOT NULL)",
 		"mail_seen (peer TEXT NOT NULL, msg_id TEXT NOT NULL, received INTEGER NOT NULL, PRIMARY KEY (peer, msg_id))",
+		"relay_book (peer_id TEXT NOT NULL, relay TEXT NOT NULL, source TEXT NOT NULL, added INTEGER NOT NULL, ok INTEGER NOT NULL, fail INTEGER NOT NULL, last_ok INTEGER NOT NULL, PRIMARY KEY (peer_id, relay))",
 		"mailbox (id INTEGER PRIMARY KEY AUTOINCREMENT, recipient TEXT NOT NULL, sender TEXT NOT NULL, blob BLOB NOT NULL, received INTEGER NOT NULL)",
 	} {
 		if _, err := db.Exec("CREATE TABLE IF NOT EXISTS " + table); err != nil {
@@ -460,6 +463,9 @@ func (n *Node) RemoveContact(identifier string) error {
 	if err != nil {
 		return err
 	}
+	if n.IsSelf(c.PeerID) {
+		return errors.New("the Saved chat cannot be removed; /clear Saved deletes its messages")
+	}
 	tx, err := n.DB.Begin()
 	if err != nil {
 		return err
@@ -563,7 +569,9 @@ func (n *Node) updateContactMeta(contactID int64, m *PeerMeta) error {
 	if err := n.storeContactHeaders(contactID, m.Headers); err != nil {
 		return err
 	}
-	return n.storeContactMail(contactID, m)
+	err = n.storeContactMail(contactID, m)
+	n.noteRelayHints(contactID, m)
+	return err
 }
 
 // ---- messages ----

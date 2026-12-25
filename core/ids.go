@@ -9,13 +9,13 @@ import (
 )
 
 // IDForms returns the two written forms of a peer ID: as usual (52 characters) and
-// packed (43 characters, the public key in base64url). Both are accepted as input.
+// short (40 characters, the public key in Z85). Both are accepted as input, and so is the older base64url form (43 characters).
 func IDForms(id string) (plain, packed string, err error) {
 	pid, err := peer.Decode(trimGramiumPrefix(id))
 	if err != nil {
 		return "", "", err
 	}
-	return pid.String(), link.PackID([]byte(pid)), nil
+	return pid.String(), link.ShortID([]byte(pid)), nil
 }
 
 // trimGramiumPrefix turns any written form of a peer ID into the bare ID and

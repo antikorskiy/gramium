@@ -50,7 +50,7 @@ const helpText = `
     /proxy [url|off]             show, add or remove the saved proxy
 
   CONTACTS
-    /add <name> <id> [id2]       id: peer ID (52 or 43 characters) or /ip4/.../p2p/ID
+    /add <name> <id> [id2]       id: peer ID (52, 40 or 43 characters) or /ip4/.../p2p/ID
     /list                        contacts and unknown senders
     /whois <name|id>             details
     /remove <name|id>            delete contact and history
@@ -69,6 +69,12 @@ const helpText = `
     /clear                       delete the history of this chat on this device
     /timer [off|30s|5m|2h|7d]    disappearing messages in this chat
     /safety [verified|unverify|history]  compare the safety number; history shows what is recorded
+    /bridge [<line>...|off]      reach the network through bridges (censorship); several lines = several hops
+    /relays [<contact> [add|remove <multiaddr>]]   fallback relays kept per contact (used when direct paths are blocked)
+    /saved                       your private notes chat (nothing leaves this computer)
+    /pin [chat] | /unpin [chat]  pin a chat to the top (Alt+P in the chat)
+    /cleanup                     remove leftovers of deleted chats, plaintext copies; compact the database
+    /killpass [off]              a second password that destroys all data instead of opening it
     /diag                        check the connection and explain problems
     /lock [now|off|<minutes>]    lock the screen (default: after 15 minutes idle)
     /forward <#number> <to>      forward a message (numbers are shown by /search)
@@ -85,6 +91,7 @@ const helpText = `
     /group role <group> <contact> member|moderator|admin
     /group rename|info|leave <group>
     /group edit <group> <id> <text>     /group del <group> <id>
+    /channel create <name> [contact]... | list | welcome [#channel] <text|off>   channels: editors post, subscribers read
 
   OFFLINE DELIVERY
     /mailbox add|remove <contact>  let their node hold messages for you
@@ -443,13 +450,22 @@ func (c *cli) Contacts() ([]tui.Contact, error) {
 	}
 	for _, k := range contacts {
 		if k.PeerID != "" {
-			fingerprint, emoji, verified := c.node.Fingerprint(k.PeerID)
-			out = append(out, tui.Contact{ID: k.PeerID, Name: k.ShortLabel(), Unknown: k.Name == "", Blocked: k.Blocked,
-				Fingerprint: fingerprint, Emoji: emoji, Verified: verified})
+			entry := tui.Contact{ID: k.PeerID, Name: k.ShortLabel(), Unknown: k.Name == "", Blocked: k.Blocked}
+			if !c.node.IsSelf(k.PeerID) { // there is no one to compare with in the Saved chat
+				entry.Fingerprint, entry.Emoji, entry.Verified = c.node.Fingerprint(k.PeerID)
+			}
+			out = append(out, entry)
 		}
 	}
-	return out, nil
+	return tui.PinFirst(out, c.node.Pins()), nil
 }
+
+// Drafts, SetDraft and SetPinned make unsent text and pins work (tui.Drafter, tui.Pinner).
+func (c *cli) Drafts() map[string]string { return c.node.Drafts() }
+
+func (c *cli) SetDraft(id, text string) { c.node.SetDraft(id, text) }
+
+func (c *cli) SetPinned(id string, on bool) error { return c.node.SetPinned(id, on) }
 
 func (c *cli) History(id string) ([]tui.Message, error) {
 	history := c.node.History
@@ -568,6 +584,12 @@ func RunCLI(opts options) int {
 		fmt.Printf("[WARN] Failed to open log file: %v\n", err)
 	} else {
 		c.logFile = f
+		// Windows cannot delete an open file, so the log is closed before a wipe.
+		c.auth.BeforeWipe = func() {
+			logrus.SetOutput(io.Discard)
+			log.SetOutput(io.Discard)
+			f.Close()
+		}
 		logrus.SetOutput(f)
 		logrus.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
 		log.SetOutput(f)
@@ -614,6 +636,9 @@ func RunCLI(opts options) int {
 	}
 	c.node = node
 	running.Store(node)
+	if _, err := node.SavedContact(); err != nil {
+		c.printf("[WARN] Saved chat: %v\n", err)
+	}
 
 	code := 0
 	if err := node.Start(); err != nil {
@@ -631,9 +656,13 @@ func RunCLI(opts options) int {
 		c.println("\n[INFO] Enter a command (/help for list)")
 		c.loop()
 	}
-	if err := node.Stop(); err != nil {
+	if err := node.Stop(); err != nil && !c.auth.Wiped() {
 		fmt.Printf("[ERROR] Failed to save database: %v\n", err)
 		code = 1
+	}
+	if c.auth.Wiped() {
+		fmt.Println("[ERROR] invalid password") // what a wrong password looks like
+		return 1
 	}
 	if c.purged {
 		fmt.Println("[OK] All data deleted.")
@@ -756,6 +785,9 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 	case "/group":
 		return false, c.group(rest)
 
+	case "/channel":
+		return false, c.channel(rest)
+
 	case "/sendfile":
 		who, path := cut(rest)
 		if who == "" || path == "" {
@@ -856,7 +888,7 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 	case "/lan", "/pex":
 		return false, c.discoveryCommand(cmd, args)
 
-	case "/search", "/delete", "/clear", "/timer", "/safety", "/bell", "/mouse", "/padding", "/privacy", "/diag", "/lock", "/forward":
+	case "/search", "/delete", "/clear", "/timer", "/safety", "/bell", "/mouse", "/padding", "/privacy", "/diag", "/lock", "/forward", "/saved", "/pin", "/unpin", "/killpass", "/cleanup", "/bridge", "/relays":
 		return false, c.historyCommand(cmd, rest, args)
 
 	case "/bootstrap":
@@ -1255,7 +1287,7 @@ func (c *cli) proxy(args []string) error {
 	}
 	c.println("[OK] Proxy saved and applied:", core.RedactProxy(args[0]))
 	c.warnNetwork()
-	if u, err := url.Parse(args[0]); err == nil {
+	if u, err := url.Parse(args[0]); err == nil && !strings.HasPrefix(args[0], safe.BridgePrefix) {
 		conn, err := net.DialTimeout("tcp", u.Host, 5*time.Second)
 		if err != nil {
 			c.println("[WARNING] The proxy does not answer; nothing will connect until it does")
@@ -1343,7 +1375,7 @@ func (c *cli) printID() {
 	c.printIDForms("Your ID", c.node.PeerID.String())
 }
 
-// printIDForms shows both written forms of a peer ID (52 and 43 characters), each with its QR code.
+// printIDForms shows both written forms of a peer ID (52 and 40 characters), each with its QR code.
 func (c *cli) printIDForms(label, id string) {
 	plain, packed, err := core.IDForms(id)
 	if err != nil {
@@ -1380,7 +1412,7 @@ func (c *cli) warnNetwork() {
 }
 
 // commandNames are completed with Tab.
-var commandNames = []string{"/add", "/addr", "/backup", "/diag", "/forward", "/lock", "/padding", "/privacy", "/bell", "/block", "/bootstrap", "/changepass", "/clear", "/decryptdb",
-	"/delete", "/files", "/group", "/header", "/help", "/history", "/ip", "/key", "/lan", "/list", "/mailbox",
+var commandNames = []string{"/add", "/addr", "/backup", "/bridge", "/relays", "/cleanup", "/diag", "/killpass", "/pin", "/saved", "/unpin", "/forward", "/lock", "/padding", "/privacy", "/bell", "/block", "/bootstrap", "/changepass", "/clear", "/decryptdb",
+	"/delete", "/files", "/group", "/channel", "/header", "/help", "/history", "/ip", "/key", "/lan", "/list", "/mailbox",
 	"/me", "/metrics", "/mouse", "/pex", "/ping", "/proxy", "/purge", "/qr", "/remove", "/search", "/send", "/sendfile",
 	"/setmeta", "/safety", "/status", "/switch", "/timer", "/unblock", "/verify", "/whois"}

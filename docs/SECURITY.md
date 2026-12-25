@@ -39,7 +39,7 @@ Then: sender meta, receiver meta, message frame, acknowledgement. The acknowledg
 - Sybil and eclipse attacks on the DHT. Peer identity is still verified, but lookups can be blocked.
 - Availability: anyone can open streams; rate limits only reduce the damage.
 - Forward secrecy of stored history: it is kept until you delete it.
-- There are no read receipts and no group chats.
+- There are no read receipts.
 
 ## Network model
 
@@ -97,6 +97,21 @@ Limits and risks:
 - An invitation link is a bearer secret: single use, 7 days, redeemed only through its creator. With `/group invite <group> <contact|id>` it works only for that peer (the check is made by the inviter, so it holds only while the inviter is honest).
 - Events are not signed with a post-quantum algorithm; transport encryption is post-quantum hybrid.
 
+## Channels
+
+A channel is a group whose first event is marked `channel`. The marker is signed, so it cannot be changed later.
+Only moderators (editors), admins and the creator can post or edit; deleting works as in groups. Admins and the creator set the
+welcome text with a signed event, and new members see it first. Rules are enforced by every replica, so a subscriber cannot
+post by modifying their client, and a post by an editor demoted concurrently is voided on every replica. Up to 300 members.
+Subscribers synchronise only with moderators and above, so they do not connect to each other.
+
+Limits, plainly:
+- The log is shared: every subscriber receives the member list and so sees the peer IDs of all other subscribers. Channels do not hide subscribers from each other.
+- Editors and admins connect to every subscriber and see their IP addresses (use a proxy or a bridge).
+- New subscribers receive the whole history. Invitation links are bearer secrets: a channel is not "public" in the sense of open join by name; there is no directory and no search.
+- Authorship is signed and provable (no deniability); there are no anonymous posts.
+- Large channels load their editors: each sync round contacts every subscriber, once a minute.
+
 ## Mailboxes
 
 A mailbox is a contact's node that holds messages while you are offline. Serving is off by default.
@@ -129,6 +144,31 @@ once you marked the contact verified. Both people see the same code. If someone 
 different code. Read it aloud or compare it through another channel; for a stronger check use the 60-digit safety number
 (`/safety`). 60 bits resists accidental mismatch and casual forgery, but not an attacker who can spend about 2^60 work
 on generating look-alike identities for one specific pair, so verify with the full safety number when the stakes are high.
+
+## Kill password
+
+`/killpass` sets a second password. Typing it at the login prompt, at the screen lock, or at any prompt that asks for the
+master key does not open the account: Gramium overwrites and deletes the database, received files, backups made in the data
+directory, the log, exports and temporary files, then reports a failed decryption, like a mistyped password. Only a salted
+Argon2id hash of the kill password is stored (`<database>.chk`). With login+password accounts you type your usual login and
+the kill password; with a seed phrase you type the kill password where the phrase is asked.
+
+Limits, plainly:
+- It protects only against someone who makes you type passwords on this computer. It does nothing against anyone who already
+  copied the files: they can try passwords offline, and the kill password is never consulted.
+- The `.chk` file shows that a kill password exists. It is not hidden.
+- Overwriting is best effort. SSDs, journaling file systems and snapshots can keep old blocks. What helps more is that the
+  database, whose keys protect received files, is gone, and the files are encrypted anyway.
+- Backups and exports you stored elsewhere stay where they are.
+- It cannot be undone. Test it only on a copy of the data directory.
+
+## Saved, drafts, pins, cleanup
+
+The Saved chat is a contact row with your own peer ID. Messages in it are never sent to the network. It cannot be removed;
+`/clear Saved` deletes its messages. Drafts are stored in the encrypted database and written to disk with the next save;
+text starting with `/` is never stored. `/cleanup` deletes only data that nothing refers to (messages of removed contacts,
+empty unknown senders, stale invitations and replay records, plaintext copies in `files/opened` and `decrypted/`), empties
+the log and compacts the database. Named contacts, existing chats, received files and backups are not touched.
 
 ## Screen lock
 
@@ -190,3 +230,18 @@ The node must stay running. Open TCP port 4001 in its firewall.
 ## Compatibility
 
 Peers with different protocol versions cannot exchange messages. Messages stay queued for up to 7 days.
+
+## Bridges (`internal/tunnel`)
+
+Bridges are custom and **unaudited**; not tested against real DPI (TSPU, GFW).
+
+- `obfs`: no fixed bytes. The client hello is an ephemeral X25519 key XOR-masked with a key derived from the server's public key and a salt, a lengths mask, a 16-byte MAC bound to the current hour, and random padding. The server accepts only a valid MAC and a salt not seen in the last 3 hours (replay cache, 1M entries). Records are AES-GCM with masked lengths and random padding. Session keys mix an ephemeral and the server's static DH.
+- `ws`: optional TLS (pinned self-signed certificate or a normal one), then WebSocket, then the same handshake. A request that is not a tunnel request gets a decoy page or a reverse-proxied real site.
+- Failed handshakes are drained silently and closed, so a probe learns nothing. Hello timeout 15 s.
+- The exit refuses loopback, private, link-local and multicast targets (resolved first, then the checked IP is dialled) unless `-allow-private`.
+- Chains: each hop learns only the next hop; the last learns the target. The first hop sees your IP; a single hop that is also your contact's host can correlate both sides.
+- Not done: uTLS (Go's TLS ClientHello is distinguishable), Reality-style handshake borrowing, QUIC/UDP. Operators see timing and volume. A bridge key file (`bridge.key`, mode 0600) must stay secret; a leaked key lets anyone impersonate the bridge.
+
+## Relay book
+
+Per contact, up to 8 relays are kept (`relay_book`): ones the contact advertises in its metadata, ones seen in its addresses, ones you add. When a direct dial fails, up to 5 are tried (contact's list first, then relays that worked for others), each for 15 s. A contact is untrusted: advertised relays with loopback, private or link-local addresses are dropped, so a contact cannot make you probe your LAN. A relay sees that you and the contact talk (both peer IDs, timing, sizes), not the content. A contact who advertises hostile relays can only make delivery slower or route it through a node it controls; content stays protected by the second layer.

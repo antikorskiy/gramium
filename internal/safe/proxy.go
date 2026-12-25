@@ -13,8 +13,14 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
+
+	"gramium/internal/tunnel"
 )
+
+// BridgePrefix starts a proxy setting that is a chain of Gramium bridges.
+const BridgePrefix = "bridge:"
 
 // DialFunc matches net.Dialer.DialContext.
 type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -22,6 +28,14 @@ type DialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 // ProxyDialer returns a dialer that sends TCP through a socks5, socks5h, http or https proxy.
 // Host names are passed to the proxy, so they are not resolved locally.
 func ProxyDialer(raw string) (DialFunc, error) {
+	// "bridge:" and bridge lines: one or more Gramium bridges instead of a SOCKS or HTTP proxy.
+	if text, ok := strings.CutPrefix(raw, BridgePrefix); ok {
+		hops, err := tunnel.ParseChain(text)
+		if err != nil {
+			return nil, err
+		}
+		return tunnel.NewDialer(hops).DialContext, nil
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil, errors.New("invalid proxy URL") // the parse error may echo credentials
@@ -181,6 +195,9 @@ func httpConnect(c net.Conn, user *url.Userinfo, addr string) (net.Conn, error) 
 
 // ProxyWarning reports a proxy setting that exposes its password on the network.
 func ProxyWarning(raw string) string {
+	if strings.HasPrefix(raw, BridgePrefix) {
+		return "" // bridges are encrypted end to end
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.User == nil || u.Scheme == "https" || u.Hostname() == "localhost" {
 		return ""

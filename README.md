@@ -1,49 +1,77 @@
 # Gramium — Decentralized Messenger
 
-**Gramium** is a secure, decentralized messenger built on libp2p.  
-The project is under active development. The current version provides a fully functional **CLI interface** (GUI is disabled).  
+**Gramium** is a serverless, end-to-end encrypted messenger for the terminal, built on libp2p (Go).
+Peers find each other through a Kademlia DHT, the local network or peer exchange. Messages go directly between devices,
+inside a second post-quantum encryption layer. Offline delivery, groups, file transfer, proxies, bridges and relay fallbacks need no central server.
 
-The codebase contains commented fragments related to the **Tox** protocol, but **Tox support is completely disabled** and will be reconsidered in the future.
+The interface is a full-screen terminal UI (plus a plain line mode). The GUI is not implemented.
+The codebase contains commented fragments for the **Tox** protocol. Tox support is **disabled**; do not remove those fragments.
+
+**Status: not audited.** The second layer, the bridge protocol and the group log are custom designs. See [docs/SECURITY.md](docs/SECURITY.md).
 
 ---
 
-## ✨ Features
+## ✨ Everything Gramium does
 
-- **Encrypted local storage**: contacts, messages and keys are stored in an SQLite database encrypted with AES-256-GCM.
-- **Three authentication methods**: master password, login + password, BIP-39 seed phrase (12 words).
-- **Offline queue**: undelivered messages are retried every 30 seconds while Gramium runs, for up to 7 days.
-- **Delivery acknowledgements** (protocol `/gramium/3.0.0`).
-- **Second encryption layer inside Noise**: X25519 + ML-KEM-1024, identity signatures, AES-256-GCM, 1 KiB padding.
-- **Optional shared key per contact** (`/key`): protects even if the public-key algorithms are broken.
-- **Full-screen terminal UI**: chats, unread counters, colours; no extra programs needed.
-- **Proxy support**: SOCKS5 and HTTP(S) CONNECT for peer connections and `/ip`.
-- **Contacts**: local names that peers cannot change, blocking, rate limits for incoming messages.
-- **Local discovery (LSD)**: UDP multicast `239.255.71.82:47821`; works without internet.
-- **Peer exchange (PeX)**: Gramium nodes share addresses; contacts are never listed.
-- **Every node helps the network**: relay service, and DHT server when publicly reachable.
-- **Disappearing messages**, history search and deletion, safety numbers, sound notification.
-- **File transfer** up to 100 MiB over a direct connection.
-- **Group chats** up to 50 members: signed replicated history, roles, invitation links, no server.
-- **Offline delivery** through a contact's always-on node (mailbox).
-- **QR code** of your ID at start and in `/me`.
-- **Metrics view**: peers, speed, DHT, discovery, messages.
-- **libp2p** with Kademlia DHT and Noise transport encryption.
+### Identity and accounts
+- **Peer ID** from an Ed25519 key. Two accepted forms: the usual 52-character form and a short 40-character form (the public key in Z85/base85). Both work everywhere, and the older 43-character base64url form is still accepted; the Profile window shows the full one first.
+- **Three login methods**: master password, login + password, 12-word BIP-39 seed phrase (same seed = same identity). Passwords need 12+ characters; a forgotten password or phrase cannot be recovered. `/changepass` changes password or login.
+- **Encrypted storage**: in-memory SQLite, saved atomically as AES-256-GCM with an Argon2id key (time 2, 64 MB, 4 threads), random nonce per save. Older databases migrate on first start (a `.bak` copy is kept).
+- **Kill password** (`/killpass`): typed instead of the real one, it destroys all data and reports a normal "wrong password".
+- **Screen lock** (`/lock`): locks after 15 minutes without input; unlock asks for the login secret again.
+- **Encrypted backup** (`/backup`, `gramium -restore <file>`): separate passphrase, Argon2id (time 3, 64 MiB, 4).
+- **`/decryptdb`** exports an unencrypted database (contains the private key). **`/purge`** deletes all data.
+
+### Messaging
+- Direct messages, queued and retried every 30 s for up to 7 days when the peer is offline, with delivery acknowledgements.
+- **Disappearing messages** (`/timer`), local **search** with filters (`from:`, `since:`, `before:`), **delete** and **clear**, **forward** (`/forward`), history integrity check (`/verify`).
+- **Saved** chat (`/saved`): notes to yourself; nothing leaves the computer.
+- **Drafts** kept per chat across restarts (✎ marker; commands are never stored). **Pinned chats** (`/pin`, `/unpin`, Alt+P).
+- **Contacts**: local names that peers cannot change, block/unblock, per-peer rate limits, custom profile (`/setmeta`) and headers (`/header`, up to 20).
+- **Sound notification** (`/bell`): built-in original tone, no samples.
+- **Metadata minimising**: `/privacy minimal` hides client version and OS; `/padding 1|4|16` sets the smallest record in KiB.
+
+### Groups, files, offline delivery
+- **Groups** up to 50 members: signed append-only event log replicated between members, roles (creator, admin, moderator, member), invitation links (single use, 7 days, optionally bound to one peer), history for new members, rename, edit, delete, leave. No server and no group key.
+- **Channels** (`/channel`): like Telegram channels on the same signed log. Creator and admins manage; moderators act as editors (post, edit, delete); members are read-only subscribers. Welcome text shown first to new subscribers, up to 300 subscribers, invitation links as for groups. Subscribers sync only with editors and admins.
+- **File transfer** up to 100 MiB over a direct connection, to a contact or a group; received files are stored encrypted (`/files`).
+- **Mailboxes**: a contact's always-on node holds sealed messages for you (X25519 + ML-KEM-1024, signed). Sealing keys rotate every 3 days. Messages are left in every mailbox you listed and kept at most 7 days.
+
+### Cryptography
+- libp2p Noise transport, plus a **second layer** inside it (`internal/pq`): X25519 + ML-KEM-1024, Ed25519 identity signatures, HKDF-SHA256, AES-256-GCM, padding to 1 KiB. Fresh keys per stream.
+- Optional **shared key per contact** (`/key`) mixed into the key derivation: still protects if the public-key algorithms are broken.
+- **Key check** in every chat title: a short code and ten emoji derived from both peer IDs; `/safety` shows 60 digits; `/safety <contact> history` shows the local trust log (verification, name changes).
+
+### Networking and discovery
+- Kademlia DHT, bootstrap management (`/bootstrap`), private network mode (`/bootstrap public off`), `/ping`, `/addr`, `/ip`, `/status`, `/diag` (connection check with explanations).
+- **LSD**: UDP multicast `239.255.71.82:47821` for local discovery without internet (`/lan`). **PeX**: nodes share addresses of connected Gramium nodes, never contacts (`/pex`).
+- **Every node helps**: libp2p relay and AutoNAT services, DHT server once publicly reachable.
+- **Metrics** window and `/metrics`: peers, speed, DHT, discovery, messages.
+- Modes: `speed` (default) and `anonymity` (needs a proxy; no inbound connections) via `/switch`.
+
+### Censorship resistance
+- **Proxy** (`/proxy`): SOCKS5 and HTTP(S) CONNECT; outbound-only, relays carry inbound traffic.
+- **Bridges** (`gramium bridge`, `/bridge`): obfuscated-stream or TLS+WebSocket transports, chains of 1–5 hops, decoy site for probes. See below.
+- **Relay book** (`/relays`): fallback relays collected per contact and used when direct dialing fails. See below.
+
+### Terminal interface
+- Full-screen UI with colours (`NO_COLOR=1` disables), mouse and keyboard control, tab completion, scrollback loading, bracketed paste, own line editor on login prompts, Profile window with copy (OSC 52 + system clipboard), QR codes as ASCII (`/qr`, also for IDs and invitation links).
+- Cross-platform: Windows 10+, Linux, macOS, FreeBSD (amd64), Android via Termux.
 
 ## ⚠️ Privacy limits
 
-- Without `/key`, peer authentication relies on Ed25519, which a large quantum computer could forge.
-- The second layer uses Go standard library algorithms, but its protocol is custom and **not audited**.
-- No layer protects a compromised device.
+- Without `/key`, authentication relies on Ed25519, which a large quantum computer could forge.
+- The second layer uses Go standard-library algorithms in a custom protocol; **not audited**.
+- No layer protects a compromised device. The decrypted database is in process memory and may reach swap or hibernation files.
 - Version 3.0.0 cannot talk to older builds.
-- In `speed` mode, peers and DHT nodes see your IP address.
-- `anonymity` mode requires `--proxy` and does not listen for direct connections. It is **not** an audited anonymity system. Peer ID stays the same, and relays and peers see traffic timing.
-- DNS multiaddresses learned from other peers may be resolved locally, outside the proxy.
-- Being reachable behind a proxy depends on finding a public relay. Relays are limited and not guaranteed.
-- While Gramium runs, the decrypted database is in process memory. The OS may still write it to swap or hibernation files.
-- By default Gramium joins the public libp2p DHT. `/bootstrap public off` separates it, but is not access control.
+- In `speed` mode, peers and DHT nodes see your IP address. Group members and relays learn it too unless you use a proxy.
+- `anonymity` mode requires a proxy and is **not** an audited anonymity system; peer ID is constant, timing is visible.
+- DNS multiaddresses learned from peers may be resolved locally, outside the proxy.
+- Contacts learn the relays that carry your address (relay book). `/privacy minimal` stops sending them.
+- By default Gramium joins the public libp2p DHT. `/bootstrap public off` separates it; this is not access control.
+- `/purge`, the kill password and `/cleanup` cannot guarantee erasure on SSDs, snapshots or backups.
 
-Protocol, threat model and own bootstrap node: [docs/SECURITY.md](docs/SECURITY.md).
-- `/purge` deletes files but cannot guarantee erasure on SSDs, snapshots or backups.
+Protocol and threat model: [docs/SECURITY.md](docs/SECURITY.md).
 
 ---
 
@@ -85,6 +113,8 @@ A tag with a hyphen (`v0.1.0-rc1`) makes a pre-release.
 ./gramium --anonymity --proxy=socks5://127.0.0.1:9050   # Tor
 ./gramium --data-dir=./alice                            # second local profile
 ./gramium --port=4001                                   # fixed port: own bootstrap node
+./gramium -restore backup.grmbak                        # restore a backup into an empty data dir
+./gramium bridge -listen :443 -public host:443          # run a bridge (see below)
 ```
 
 `-cli` is accepted for compatibility. The GUI is not implemented yet.
@@ -118,6 +148,22 @@ Windows needs Windows 10 or later. Linux, macOS, FreeBSD and Termux use any ANSI
 The proxy is stored in the encrypted database and used from the first connection on the next start.
 `--proxy=URL` overrides it for one run.
 
+## 🛡 Censorship resistance
+
+Bridges carry libp2p traffic through one or more hops that look like random bytes or like a TLS WebSocket site.
+
+- Operator: `gramium bridge -listen :443 -public host:port` (transport `obfs`, default) or `-transport ws` (TLS + WebSocket; unknown requests get a decoy page or a reverse-proxied real site with `-decoy URL`). It prints a bridge line and keeps its key in `bridge.key`.
+- User: `/bridge <line> [<line>...]`; several lines form a chain (max 5 hops, entry sees only the next hop, exit sees only the target). `/bridge off` disables it.
+- Bridge mode is outbound only: no listening, no LAN discovery, no DHT serving. Contacts reach you through relays. Add bootstrap nodes by IP (`/bootstrap`), `/dns` addresses are skipped.
+- Relay book: every contact gets a list of fallback relays, learned from the contact's own metadata and from addresses seen in use, ranked by success. If a direct dial fails, delivery retries through them. Inspect and edit with `/relays [<contact> [add|remove <multiaddr>]]`. Only TCP relays with public addresses are accepted from contacts (loopback, LAN and link-local relays are ignored); `add` accepts any valid address. Up to 8 per contact, 5 shared. `/privacy minimal` stops advertising yours.
+
+Limits, stated plainly:
+- Not tested against real DPI (TSPU, GFW). The protocol is custom and has had no independent crypto review.
+- `ws` uses Go's TLS stack; its ClientHello is distinguishable from a browser's (no uTLS). It is not XTLS-Reality: it does not borrow a real site's handshake. Use a real domain and certificate (`-tls-cert`, `-tls-key`) for the best camouflage; a self-signed certificate is pinned instead.
+- No QUIC/UDP transport yet.
+- Active probing: bridges answer a failed handshake with silence, `ws` bridges with the decoy.
+- Private, loopback and link-local targets are refused by bridges unless `-allow-private`.
+
 ## ⌨️ Commands
 
 Mouse and keyboard both work: click a chat in the sidebar, scroll with the wheel, click in the input line to place the cursor,
@@ -128,14 +174,16 @@ Keyboard only is enough: Tab/Shift+Tab or Ctrl+↑/↓ switch chats, Alt+1..9 ju
 Alt+↑/↓ (or Ctrl+P/N) browse earlier commands, then ↑/↓ continue; PgUp/PgDn/↑/↓ scroll, Home/End on an empty line jump to the oldest/newest,
 F1 shows help, Ctrl+K/U/W delete to end/start/word, Ctrl+←/→ or Alt+B/F move by word. The login prompts use the same editing keys.
 
-The **Profile** window (third entry in the sidebar, Alt+3) lists your Peer ID (full 52-character form first, then the short 43-character form), addresses, version, mode, data directory, mailboxes and contact count.
+Unsent text is kept per chat (a ✎ marks chats with a draft) and survives restarts; lines starting with `/` are never stored.
+
+The **Profile** window (third entry in the sidebar, Alt+3) lists your Peer ID (full 52-character form first, then the short 40-character form), addresses, version, mode, data directory, mailboxes and contact count.
 Select a field with ↑/↓ and press Enter, or click it, to copy it. Copying uses OSC 52 (most modern terminals) plus the system clipboard tool when present
 (PowerShell on Windows, pbcopy, wl-copy, xclip, xsel, termux). Paste with Ctrl+V or Shift+Insert, or the terminal's own paste (bracketed paste is supported);
 line breaks become spaces. If your terminal does not forward the mouse paste, hold Shift while selecting.
 
 Tab completes commands (after `/`), contact names and `#groups`. Scrolling to the top of a chat loads older messages.
 
-A peer ID has two forms, both accepted everywhere: the usual one (52 characters) and a packed one (43 characters, the public key in base64url).
+A peer ID has two forms, both accepted everywhere: the usual one (52 characters) and a short one (40 characters: the 32-byte public key in Z85, which uses `0-9 a-z A-Z` and `.-:+=^!/*?&<>()[]{}@%$#`). The older 43-character base64url form is still accepted. Quote the short form in a shell.
 Invitations are `gramium:group/<binary data in base64url>`.
 
 In a chat, a line without `/` is sent as a message. A line starting with `/` is a command and is never sent.
@@ -166,7 +214,12 @@ In a chat, a line without `/` is sent as a message. A line starting with `/` is 
 | `/sendfile <name\|#group> <path>` | Send a file |
 | `/files [open <name>]` | Received files (stored encrypted) |
 | `/group create\|list\|invite\|join\|add\|remove\|role\|rename\|edit\|del\|info\|leave` | Group chats |
+| `/channel create <name> [contact]...\|list\|welcome [#channel] <text\|off>` | Channels; `/channel info\|invite\|join\|add\|remove\|role\|rename\|edit\|del\|leave` work as in `/group` (moderator = editor, member = subscriber) |
 | `/mailbox add\|remove\|serve\|rotate\|list` | Offline delivery; `rotate` starts a new sealing key now (it also rotates every 3 days) |
+| `/saved` | A private chat with yourself for notes: nothing leaves your computer; pinned by default |
+| `/pin [chat]`, `/unpin [chat]` | Pin a chat to the top of the list (★); Alt+P does it for the open chat |
+| `/cleanup` | Removes leftovers of deleted chats, plaintext copies of opened files and database exports, empties the log, compacts the database |
+| `/killpass [off]` | A second password: typed instead of the real one it destroys all data and then reports "wrong password" |
 | `/diag` | Checks the connection (peers, bootstrap, reachability, relays, mailboxes) and explains problems |
 | `/lock [now\|off\|<minutes>]` | Locks the screen; it also locks after 15 minutes without input (asks for your login secret) |
 | `/forward <#number> <to>` | Forward a message; numbers come from `/search` |
@@ -205,6 +258,8 @@ Older builds could overwrite contact names with names sent by peers. **Check eve
 - `internal/discovery/`: multicast discovery and peer-exchange format.
 - `internal/qr/`: QR encoder.
 - `internal/safe/`: atomic writes, lock, proxy dialer, sanitizing, rate limit, padding.
+- `internal/tunnel/`: bridge protocol (obfuscated handshake, WebSocket, chains, server). `internal/relaybook/`: relay list rules.
+- `internal/pq/`, `seal/`, `keyring/`, `grouplog/`, `filexfer/`, `vault/`, `backup/`, `link/`, `diag/`, `clip/`, `sound/`, `qfilter/`: second layer, mailbox sealing and key rotation, group log, file streams, encrypted files, backups, invitation links, diagnostics, clipboard, sound, search filter.
 
 Encryption: Argon2id (time=2, 64 MB, 4 threads), AES-256-GCM, random nonce per save, atomic file replace.
 

@@ -33,6 +33,9 @@ const (
 	Deleted = "MESSAGE_DELETED"
 	Renamed = "GROUP_UPDATED"
 	Ranked  = "ROLE_CHANGED"
+	Welcome = "GROUP_WELCOME" // sets the welcome text shown to new members
+
+	KindChannel = "channel" // value of Body.Kind in the first event of a channel
 )
 
 // Role orders what a member may do.
@@ -71,10 +74,13 @@ const (
 	MaxText    = 8192
 	MaxName    = 64
 	MaxMembers = 50
-	maxParents = 16
-	maxControl = 2000
-	maxEvents  = 50000
-	domain     = "gramium group event v1\x00"
+	// MaxSubscribers is the member limit of a channel.
+	MaxSubscribers = 300
+	MaxWelcome     = 1024
+	maxParents     = 16
+	maxControl     = 2000
+	maxEvents      = 50000
+	domain         = "gramium group event v1\x00"
 )
 
 // Body is the signed content of an event.
@@ -91,6 +97,7 @@ type Body struct {
 	Name    string   `json:"name,omitempty"`
 	Text    string   `json:"text,omitempty"`
 	Target  string   `json:"target,omitempty"` // message concerned
+	Kind    string   `json:"kind,omitempty"`   // "channel" in the first event of a channel
 }
 
 // Event is a signed body. Its ID is the hash of the body, so a group ID also
@@ -184,8 +191,11 @@ func (l *Log) Len() int { return len(l.nodes) }
 func (l *Log) Has(id string) bool { _, ok := l.index[id]; return ok }
 
 func isControl(t string) bool {
-	return t == Created || t == Joined || t == Left || t == Kicked || t == Ranked || t == Renamed
+	return t == Created || t == Joined || t == Left || t == Kicked || t == Ranked || t == Renamed || t == Welcome
 }
+
+// Channel reports whether the group is a channel: members below Moderator can only read.
+func (l *Log) Channel() bool { return len(l.nodes) > 0 && l.nodes[0].body.Kind == KindChannel }
 
 func validName(s string) bool {
 	if s == "" || len(s) > MaxName || !utf8.ValidString(s) || strings.TrimSpace(s) != s || strings.HasPrefix(s, "#") {
@@ -238,7 +248,7 @@ func (l *Log) add(e Event, keep bool) (bool, error) {
 	}
 	n := node{id: id, event: e, body: b, control: -1}
 	if len(l.nodes) == 0 {
-		if b.Type != Created || b.Group != "" || len(b.Parents) != 0 || !validName(b.Name) {
+		if b.Type != Created || b.Group != "" || len(b.Parents) != 0 || !validName(b.Name) || b.Kind != "" && b.Kind != KindChannel {
 			return false, errors.New("the first event must create the group")
 		}
 	} else {
@@ -339,7 +349,11 @@ func (l *Log) allowed(n node) error {
 		if author < Admin || len(b.Subject) == 0 || l.rights(b.Subject, n.past, nil) != None {
 			return deny
 		}
-		if len(l.members(n.past, nil)) >= MaxMembers {
+		limit := MaxMembers
+		if l.Channel() {
+			limit = MaxSubscribers
+		}
+		if len(l.members(n.past, nil)) >= limit {
 			return errors.New("the group is full")
 		}
 	case Kicked:
@@ -365,9 +379,16 @@ func (l *Log) allowed(n node) error {
 		if author < Admin || !validName(b.Name) {
 			return deny
 		}
+	case Welcome:
+		if author < Admin || len(b.Text) > MaxWelcome || !utf8.ValidString(b.Text) {
+			return deny
+		}
 	case Posted:
 		if !validText(b.Text) {
 			return errors.New("message must be 1-8192 bytes of UTF-8")
+		}
+		if l.Channel() && author < Moderator {
+			return errors.New("only editors and admins can post in a channel")
 		}
 	case Edited, Deleted:
 		i, ok := l.index[b.Target]
@@ -375,6 +396,9 @@ func (l *Log) allowed(n node) error {
 			return deny
 		}
 		own := bytes.Equal(l.nodes[i].body.Author, b.Author)
+		if b.Type == Edited && l.Channel() && author < Moderator {
+			return deny
+		}
 		if b.Type == Edited && (!own || !validText(b.Text)) || b.Type == Deleted && !own && author < Moderator {
 			return deny
 		}
@@ -438,6 +462,8 @@ type view struct {
 // State is the group as it is now.
 type State struct {
 	Name    string
+	Welcome string // welcome text; empty if none
+	Channel bool
 	Members []Info
 }
 
@@ -467,8 +493,12 @@ func (l *Log) revokes(r int, key []byte, need Role) bool {
 
 func (l *Log) need(n *node) Role {
 	switch n.body.Type {
-	case Joined, Kicked, Renamed:
+	case Joined, Kicked, Renamed, Welcome:
 		return Admin
+	case Posted, Edited:
+		if l.Channel() {
+			return Moderator
+		}
 	case Deleted:
 		if t := l.index[n.body.Target]; !bytes.Equal(l.nodes[t].body.Author, n.body.Author) {
 			return Moderator
@@ -539,6 +569,18 @@ func (l *Log) compute() *view {
 			}
 		}
 		v.state.Name = l.nodes[latest].body.Name
+		v.state.Channel = l.Channel()
+		// The latest welcome text wins in the same way.
+		welcome := -1
+		for _, at := range l.controls {
+			if valid[at] && l.nodes[at].body.Type == Welcome && (welcome < 0 || l.nodes[at].past.has(l.nodes[welcome].control) ||
+				!l.nodes[welcome].past.has(l.nodes[at].control) && l.nodes[at].id > l.nodes[welcome].id) {
+				welcome = at
+			}
+		}
+		if welcome >= 0 {
+			v.state.Welcome = l.nodes[welcome].body.Text
+		}
 	}
 	l.cache = v
 	return v

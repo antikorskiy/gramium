@@ -49,6 +49,8 @@ type Group struct {
 	Name    string
 	Role    grouplog.Role // ours
 	Members []GroupMember
+	Channel bool   // only moderators and above post; the others read
+	Welcome string // shown to new members
 }
 
 // ---- keys ----
@@ -179,7 +181,7 @@ func (n *Node) find(ref string) (*grouplog.Log, error) {
 
 func (n *Node) describe(l *grouplog.Log) Group {
 	state := l.State()
-	g := Group{ID: l.ID(), Name: state.Name}
+	g := Group{ID: l.ID(), Name: state.Name, Channel: state.Channel, Welcome: state.Welcome}
 	for _, m := range state.Members {
 		id, name := n.keyLabel(m.Key)
 		if id == n.PeerID.String() {
@@ -276,6 +278,27 @@ func (n *Node) change(ref string, bodies ...grouplog.Body) error {
 
 // CreateGroup starts a group owned by this node and adds the contacts.
 func (n *Node) CreateGroup(name string, contacts []string) (Group, error) {
+	return n.createGroup(name, "", contacts)
+}
+
+// CreateChannel starts a channel: only moderators and above post, subscribers read.
+func (n *Node) CreateChannel(name string, contacts []string) (Group, error) {
+	return n.createGroup(name, grouplog.KindChannel, contacts)
+}
+
+// SetWelcome sets the text new members see; empty removes it. Admins and the creator can.
+func (n *Node) SetWelcome(ref, text string) error {
+	if len(text) > grouplog.MaxWelcome || safe.Text(text, grouplog.MaxWelcome) != text {
+		return fmt.Errorf("the welcome text must be printable text of at most %d bytes", grouplog.MaxWelcome)
+	}
+	return n.change(ref, grouplog.Body{Type: grouplog.Welcome, Text: text})
+}
+
+func (n *Node) createGroup(name, kind string, contacts []string) (Group, error) {
+	limit := grouplog.MaxMembers
+	if kind == grouplog.KindChannel {
+		limit = grouplog.MaxSubscribers
+	}
 	var keys [][]byte
 	for _, identifier := range contacts {
 		key, err := n.memberKey(identifier)
@@ -284,8 +307,8 @@ func (n *Node) CreateGroup(name string, contacts []string) (Group, error) {
 		}
 		keys = append(keys, key)
 	}
-	if len(keys) >= grouplog.MaxMembers {
-		return Group{}, fmt.Errorf("at most %d members", grouplog.MaxMembers)
+	if len(keys) >= limit {
+		return Group{}, fmt.Errorf("at most %d members", limit)
 	}
 
 	n.groupMu.Lock()
@@ -298,7 +321,7 @@ func (n *Node) CreateGroup(name string, contacts []string) (Group, error) {
 		return Group{}, err
 	}
 	l := grouplog.New()
-	first, err := l.Append(grouplog.Body{Type: grouplog.Created, Name: name}, public, n.PrivKey.Sign)
+	first, err := l.Append(grouplog.Body{Type: grouplog.Created, Name: name, Kind: kind}, public, n.PrivKey.Sign)
 	if err != nil {
 		return Group{}, errors.New("the name must be 1-64 printable characters and not start with #")
 	}
@@ -423,6 +446,7 @@ func (n *Node) LeaveGroup(ref string) error {
 var groupNotes = map[string]string{
 	grouplog.Created: "created the group", grouplog.Joined: "added", grouplog.Left: "left the group",
 	grouplog.Kicked: "removed", grouplog.Renamed: "renamed the group to", grouplog.Ranked: "set the role of",
+	grouplog.Welcome: "changed the welcome text",
 }
 
 func (n *Node) message(gid string, e grouplog.Entry) Message {
@@ -458,6 +482,14 @@ func (n *Node) GroupHistory(ref string, limit int) ([]Message, error) {
 	}
 	entries := l.Entries()
 	var out []Message
+	if w := l.State().Welcome; w != "" {
+		// Shown first, as the pinned welcome of the group.
+		first := time.Time{}
+		if len(entries) > 0 {
+			first = entries[0].Time
+		}
+		out = append(out, Message{Group: l.ID(), Ref: "welcome", Sender: "welcome", Text: w, Time: first, State: StateDelivered})
+	}
 	for _, e := range entries[max(len(entries)-limit, 0):] {
 		out = append(out, n.message(l.ID(), e))
 	}
@@ -746,7 +778,11 @@ func (r *replica) announce() {
 	if l != nil && err == nil {
 		switch {
 		case r.pending != nil && l == r.pending:
-			events = append(events, Event{Kind: EventNotice, Text: "[INFO] You are now in the group #" + l.State().Name})
+			state := l.State()
+			events = append(events, Event{Kind: EventNotice, Text: "[INFO] You are now in the group #" + state.Name})
+			if state.Welcome != "" {
+				events = append(events, Event{Kind: EventNotice, Text: "[INFO] Welcome: " + safe.Text(state.Welcome, 400)})
+			}
 		case len(r.fresh) > 0 && l.State().Role(key) == grouplog.None:
 			events = append(events, Event{Kind: EventNotice, Text: "[WARN] You are no longer in the group #" + l.State().Name})
 		default:
@@ -977,7 +1013,13 @@ func (n *Node) syncGroups() {
 		if err != nil || state.Role(mine) == grouplog.None && !leaving {
 			continue
 		}
+		// In a channel readers talk only to moderators and above: it keeps load off the
+		// subscribers and hides their addresses from each other.
+		readerOfChannel := state.Channel && state.Role(mine) < grouplog.Moderator
 		for _, m := range state.Members {
+			if readerOfChannel && m.Role < grouplog.Moderator {
+				continue
+			}
 			if pid, err := keyPeer(m.Key); err == nil && pid != n.PeerID {
 				jobs = append(jobs, job{gid, pid, leaving})
 			}

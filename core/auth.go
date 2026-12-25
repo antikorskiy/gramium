@@ -66,6 +66,10 @@ type AuthManager struct {
 	db     *sql.DB
 	key    []byte
 	salt   []byte
+	wiped  bool
+
+	// BeforeWipe runs just before the kill password destroys the data.
+	BeforeWipe func()
 
 	//TOX DISABLED!!!
 	//
@@ -347,6 +351,10 @@ func (am *AuthManager) OpenDatabase(password string) (*sql.DB, *PeerMeta, error)
 	if err := am.lockLocked(); err != nil {
 		return nil, nil, err
 	}
+	if am.killMatches(password) {
+		am.wipeLocked()
+		return nil, nil, fmt.Errorf("failed to decrypt database: %w", errWrong)
+	}
 	plain, key, salt, err := am.readEncrypted(password)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to decrypt database: %w", err)
@@ -418,7 +426,7 @@ func (am *AuthManager) Save() error {
 }
 
 func (am *AuthManager) saveLocked() error {
-	if am.db == nil {
+	if am.db == nil || am.wiped {
 		return nil
 	}
 	plain, err := image(am.db)
@@ -459,6 +467,10 @@ func (am *AuthManager) releaseLocked() {
 func (am *AuthManager) VerifyPassword(password string) error {
 	am.mu.Lock()
 	defer am.mu.Unlock()
+	if am.killMatches(password) {
+		am.wipeLocked()
+		return errors.New("invalid password")
+	}
 	if am.key != nil {
 		if subtle.ConstantTimeCompare(am.key, am.deriveKey(password, am.salt)) != 1 {
 			return errors.New("invalid password")
@@ -534,6 +546,7 @@ func (am *AuthManager) PurgeDatabase(password string) error {
 		am.dbPath,
 		am.dbPath + authMetaSuffix,
 		am.dbPath + backupSuffix,
+		am.dbPath + killSuffix,
 		am.dbPath + ".enc",
 		filepath.Join(dir, "meta.json"),
 		filepath.Join(dir, "gramium.log"),

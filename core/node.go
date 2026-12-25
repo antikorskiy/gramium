@@ -31,6 +31,7 @@ import (
 
 	"gramium/internal/grouplog"
 	"gramium/internal/safe"
+	"gramium/internal/tunnel"
 )
 
 const (
@@ -68,6 +69,7 @@ type PeerMeta struct {
 	Headers       []Header `json:"headers,omitempty"`
 	SealKey       string   `json:"seal_key,omitempty"` // for messages left in a mailbox
 	Mailboxes     []string `json:"mailboxes,omitempty"`
+	Relays        []string `json:"relays,omitempty"` // relays that carry our address, for contacts to fall back on
 }
 
 type EventKind int
@@ -540,6 +542,9 @@ func (n *Node) Proxy() string {
 
 // RedactProxy hides the password of a proxy URL for display.
 func RedactProxy(raw string) string {
+	if text, ok := strings.CutPrefix(raw, safe.BridgePrefix); ok {
+		return "bridge: " + tunnel.Redact(text)
+	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return "(invalid)"
@@ -711,7 +716,7 @@ func (n *Node) GetStatus() *StatusInfo {
 	sort.Strings(info.FailedAddrs)
 	info.BootstrapOK, info.BootstrapFailed = len(info.ConnectedAddrs), len(info.FailedAddrs)
 	info.BootstrapTotal = info.BootstrapOK + info.BootstrapFailed
-	n.DB.QueryRow("SELECT COUNT(*) FROM contacts WHERE local_name IS NOT NULL").Scan(&info.ContactsCount)
+	n.DB.QueryRow("SELECT COUNT(*) FROM contacts WHERE local_name IS NOT NULL AND peer_id IS NOT ?", n.PeerID.String()).Scan(&info.ContactsCount)
 	return info
 }
 
@@ -769,6 +774,8 @@ func (n *Node) myMetaCopy() PeerMeta {
 	n.metaMu.RUnlock()
 	if n.MinimalMeta() {
 		meta.ClientName, meta.ClientVersion, meta.ClientOS = "gramium", "", ""
+	} else {
+		meta.Relays = n.ownRelays()
 	}
 	return meta
 }

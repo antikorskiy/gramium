@@ -282,3 +282,90 @@ func TestSyncByBuckets(t *testing.T) {
 		t.Fatal(a.Len(), b.Len())
 	}
 }
+
+func channel(t testing.TB, owner user, members ...user) *Log {
+	l := New()
+	do(t, l, owner, Body{Type: Created, Name: "news", Kind: KindChannel})
+	for _, m := range members {
+		do(t, l, owner, Body{Type: Joined, Subject: m.pub})
+	}
+	return l
+}
+
+func TestChannelRights(t *testing.T) {
+	owner, admin, editor, reader, stranger := newUser(t), newUser(t), newUser(t), newUser(t), newUser(t)
+	l := channel(t, owner, admin, editor, reader)
+	if !l.Channel() || !l.State().Channel {
+		t.Fatal("not a channel")
+	}
+	do(t, l, owner, Body{Type: Ranked, Subject: admin.pub, Role: Admin})
+	do(t, l, owner, Body{Type: Ranked, Subject: editor.pub, Role: Moderator})
+
+	// Readers cannot post, edit or write a welcome; others can post.
+	denied(t, l, reader, Body{Type: Posted, Text: "hi"})
+	denied(t, l, reader, Body{Type: Welcome, Text: "x"})
+	denied(t, l, stranger, Body{Type: Posted, Text: "hi"})
+	denied(t, l, editor, Body{Type: Welcome, Text: "x"})
+	post := do(t, l, editor, Body{Type: Posted, Text: "news"})
+	do(t, l, admin, Body{Type: Posted, Text: "from admin"})
+	do(t, l, owner, Body{Type: Posted, Text: "from owner"})
+	denied(t, l, reader, Body{Type: Deleted, Target: post.ID()})
+	do(t, l, editor, Body{Type: Edited, Target: post.ID(), Text: "news v2"})
+
+	// Welcome text: latest wins, can be cleared, size limit.
+	do(t, l, admin, Body{Type: Welcome, Text: "Welcome!"})
+	if l.State().Welcome != "Welcome!" {
+		t.Fatal(l.State().Welcome)
+	}
+	do(t, l, owner, Body{Type: Welcome, Text: ""})
+	if l.State().Welcome != "" {
+		t.Fatal("not cleared")
+	}
+	do(t, l, owner, Body{Type: Welcome, Text: "Hi"})
+	denied(t, l, owner, Body{Type: Welcome, Text: string(make([]byte, MaxWelcome+1))})
+
+	// The same events replicate to a fresh node with the same result.
+	c := clone(t, l)
+	if c.State().Welcome != "Hi" || !c.Channel() || len(texts(c)) != 3 {
+		t.Fatal(c.State().Welcome, texts(c))
+	}
+}
+
+func TestChannelDemotionVoidsPost(t *testing.T) {
+	owner, editor := newUser(t), newUser(t)
+	l := channel(t, owner, editor)
+	do(t, l, owner, Body{Type: Ranked, Subject: editor.pub, Role: Moderator})
+	a := clone(t, l)
+	b := clone(t, l)
+	do(t, a, editor, Body{Type: Posted, Text: "late"})                     // written concurrently...
+	do(t, b, owner, Body{Type: Ranked, Subject: editor.pub, Role: Member}) // ...with the demotion
+	merge(t, a, b)
+	merge(t, b, a)
+	for _, l := range []*Log{a, b} {
+		if len(texts(l)) != 0 {
+			t.Fatal("a post by a demoted editor survived", texts(l))
+		}
+	}
+}
+
+func TestChannelLimitAndPlainGroups(t *testing.T) {
+	owner := newUser(t)
+	l := channel(t, owner)
+	for i := 0; i < MaxSubscribers-1; i++ {
+		do(t, l, owner, Body{Type: Joined, Subject: newUser(t).pub})
+	}
+	denied(t, l, owner, Body{Type: Joined, Subject: newUser(t).pub})
+
+	// A plain group is unchanged: members post, the limit stays 50.
+	m := newUser(t)
+	g := group(t, owner, m)
+	do(t, g, m, Body{Type: Posted, Text: "ok"})
+	if g.Channel() {
+		t.Fatal("plain group is a channel")
+	}
+	// An unknown kind is refused.
+	e := New()
+	if _, err := e.Append(Body{Type: Created, Name: "x", Kind: "other"}, owner.pub, owner.sign); err == nil {
+		t.Fatal("unknown kind accepted")
+	}
+}

@@ -54,8 +54,15 @@ func expand(id []byte) []byte {
 // PackID returns the packed form of a binary peer ID.
 func PackID(id []byte) string { return pack(shorten(id)) }
 
-// UnpackID returns the binary peer ID of a packed form.
+// UnpackID returns the binary peer ID of a short form: Z85 (40 characters) or base64url (43).
 func UnpackID(s string) ([]byte, error) {
+	if len(s) == ShortLen {
+		id, err := z85Decode(s)
+		if err != nil {
+			return nil, err
+		}
+		return expand(id), nil
+	}
 	if len(s) != PackedLen {
 		return nil, errBad
 	}

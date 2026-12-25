@@ -284,6 +284,9 @@ func (n *Node) queue(to string, data []byte, proto string) (Message, error) {
 	if c.PeerID == "" {
 		return msg, errors.New("contact has no Gramium peer ID")
 	}
+	if n.IsSelf(c.PeerID) {
+		return n.saveNote(c, data)
+	}
 	id := make([]byte, 16)
 	if _, err := rand.Read(id); err != nil {
 		return msg, err
@@ -394,7 +397,7 @@ func (n *Node) deliver(c Contact, env envelope) (MessageState, error) {
 	}
 	n.resolve(ctx, h, kad, c, pid) // on failure NewStream may still know an address
 	// Relayed connections are "limited" and must be allowed explicitly.
-	stream, err := h.NewStream(network.WithAllowLimitedConn(ctx, "gramium"), pid, protocolID)
+	stream, err := n.openStream(ctx, h, pid, c)
 	if err != nil {
 		return StatePending, fmt.Errorf("peer unreachable: %w", err)
 	}

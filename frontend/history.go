@@ -1,6 +1,9 @@
 package main
 
 import (
+	"errors"
+	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -8,6 +11,7 @@ import (
 	"gramium/core"
 	"gramium/internal/qfilter"
 	"gramium/internal/safe"
+	"gramium/internal/tunnel"
 )
 
 func isSafetyArg(s string) bool { return s == "verified" || s == "unverify" || s == "history" }
@@ -160,6 +164,198 @@ func (c *cli) historyCommand(cmd, rest string, args []string) error {
 			return usage("/mouse [on|off]")
 		}
 		c.println("[INFO] Mouse:", yes(node.UIMouse()), "(off lets the terminal select text; with it on, hold Shift to select)")
+
+	case "/bridge":
+		current := node.Proxy()
+		switch {
+		case len(args) == 0:
+			if strings.HasPrefix(current, safe.BridgePrefix) {
+				c.println("[INFO] Bridges:", core.RedactProxy(current))
+			} else {
+				c.println("[INFO] No bridge. Get a line from a bridge operator (gramium bridge) and use /bridge <line> [<line>...]")
+			}
+			return nil
+		case len(args) == 1 && args[0] == "off":
+			if strings.HasPrefix(current, safe.BridgePrefix) {
+				if err := node.SetProxy(""); err != nil {
+					return err
+				}
+			}
+			c.println("[OK] Bridges off; connections are direct now")
+			return nil
+		}
+		line := safe.BridgePrefix + strings.Join(args, " ")
+		hops, err := tunnel.ParseChain(strings.Join(args, " "))
+		if err != nil {
+			return err
+		}
+		if err := node.SetProxy(line); err != nil {
+			return err
+		}
+		c.println("[OK] Using", len(hops), "bridge(s):", core.RedactProxy(line))
+		c.println("[INFO] Bridge mode is outbound only: others reach you through relays, and LAN discovery and DHT serving are off.")
+		if conn, err := net.DialTimeout("tcp", hops[0].Addr, 5*time.Second); err != nil {
+			c.println("[WARNING] The first bridge does not answer; nothing will connect until it does")
+		} else {
+			conn.Close()
+		}
+
+	case "/relays":
+		if len(args) == 0 {
+			counts, pool := node.RelayCounts()
+			contacts, err := node.Contacts()
+			if err != nil {
+				return err
+			}
+			for _, ct := range contacts {
+				if k := counts[ct.PeerID]; k > 0 {
+					c.printf("  %s: %d relay(s)\n", ct.Name, k)
+				}
+			}
+			c.println("[INFO] Relays that worked for any contact:", pool)
+			return nil
+		}
+		if len(args) == 3 && (args[1] == "add" || args[1] == "remove") {
+			var err error
+			if args[1] == "add" {
+				err = node.AddRelay(args[0], args[2])
+			} else {
+				err = node.RemoveRelay(args[0], args[2])
+			}
+			if err != nil {
+				return err
+			}
+			c.println("[OK] Done")
+			return nil
+		}
+		if len(args) != 1 {
+			return usage("/relays [<contact> [add|remove <multiaddr>]]")
+		}
+		list, err := node.Relays(args[0])
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			c.println("[INFO] No relays yet; they are collected on each contact and added with /relays", args[0], "add <multiaddr>")
+		}
+		for _, r := range list {
+			c.printf("  %s [%s] ok=%d fail=%d\n", r.Addr, r.Source, r.OK, r.Fail)
+		}
+
+	case "/saved":
+		saved, err := node.SavedContact()
+		if err != nil {
+			return err
+		}
+		if app := c.app.Load(); app != nil {
+			app.Open(saved.PeerID)
+		} else {
+			c.println("[INFO] Notes: /send", saved.Name, "<text>; read them with /history", saved.Name)
+		}
+
+	case "/pin", "/unpin":
+		target := c.con.Current()
+		if len(args) == 1 {
+			target = args[0]
+		} else if len(args) > 1 || target == "" {
+			return usage(cmd + " [name|id|#group]   (inside a chat the current chat is used)")
+		}
+		key := ""
+		if strings.HasPrefix(target, "#") {
+			g, err := node.FindGroup(target)
+			if err != nil {
+				return err
+			}
+			key = "#" + g.ID
+		} else {
+			k, err := node.FindContact(target)
+			if err != nil {
+				return err
+			}
+			key = k.PeerID
+		}
+		if err := node.SetPinned(key, cmd == "/pin"); err != nil {
+			return err
+		}
+		c.println("[OK]", map[bool]string{true: "Pinned", false: "Unpinned"}[cmd == "/pin"])
+
+	case "/cleanup":
+		report, err := node.Cleanup()
+		if err != nil {
+			return err
+		}
+		if c.logFile != nil {
+			c.logFile.Truncate(0)
+		}
+		export := ""
+		if report.Exports {
+			export = ", the decrypted database export"
+		}
+		c.printf("[OK] Removed: %d messages of deleted contacts, %d empty unknown contacts, %d leftover records, %d decrypted file copies%s.\n",
+			report.Messages, report.Contacts, report.Rows, report.OpenedFiles, export)
+		c.printf("[OK] Log emptied. Database: %s -> %s\n", size(float64(report.DatabaseBefore)), size(float64(report.DatabaseAfter)))
+
+	case "/killpass":
+		if len(args) == 1 && args[0] == "off" {
+			password, err := c.currentPassword()
+			if err != nil {
+				return err
+			}
+			if err := c.auth.ClearKillPassword(password); err != nil {
+				return err
+			}
+			c.println("[OK] Kill password removed")
+			return nil
+		}
+		if len(args) != 0 {
+			return usage("/killpass [off]")
+		}
+		c.println("[WARNING] The kill password is a second password. Typing it instead of your usual one does NOT open the app:")
+		c.println("  it deletes the database, received files, backups made here and the log, and then says the password is wrong.")
+		c.println("  It cannot be undone. It does not protect against someone who already copied your files, and it cannot reach")
+		c.println("  backups you stored elsewhere. Typing it at any password prompt (including the screen lock) destroys the data.")
+		if answer, err := c.con.Ask("Set a kill password? (y/N): ", false); err != nil || !strings.EqualFold(answer, "y") {
+			return err
+		}
+		method, err := c.auth.LoadAuthMeta()
+		if err != nil {
+			return err
+		}
+		password, login, err := c.credentials(method)
+		if err != nil {
+			return err
+		}
+		kill, err := c.con.Ask("[KILL] Kill password: ", true)
+		if err != nil {
+			return err
+		}
+		if len([]rune(kill)) < core.MinKillLength {
+			return fmt.Errorf("use at least %d characters", core.MinKillLength)
+		}
+		again, err := c.con.Ask("Repeat: ", true)
+		if err != nil {
+			return err
+		}
+		if again != kill {
+			return errors.New("passwords do not match")
+		}
+		secret := kill
+		switch method {
+		case core.MethodLoginPassword:
+			secret = login + ";" + kill // you enter your usual login and the kill password
+		case core.MethodSeed:
+			secret = strings.ToLower(strings.Join(strings.Fields(kill), " "))
+		}
+		if err := c.auth.SetKillPassword(password, secret); err != nil {
+			return err
+		}
+		c.println("[OK] Kill password set. Test it only on a copy of your data directory: using it destroys everything.")
+		switch method {
+		case core.MethodLoginPassword:
+			c.println("[INFO] Enter your usual login, and the kill password where the password is asked.")
+		case core.MethodSeed:
+			c.println("[INFO] Type the kill password where the seed phrase is asked.")
+		}
 
 	case "/diag":
 		for _, f := range c.Diagnose() {

@@ -21,6 +21,9 @@ type options struct {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "bridge" {
+		os.Exit(runBridge(os.Args[2:]))
+	}
 	proxy := flag.String("proxy", "", "proxy for this run only (save one with /proxy): socks5://, http:// or https://host:port")
 	dataDir := flag.String("data-dir", "", "data directory (default ~/.gramium)")
 	anonymity := flag.Bool("anonymity", false, "relay-only mode through --proxy (for example Tor)")

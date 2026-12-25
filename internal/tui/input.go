@@ -36,6 +36,7 @@ const (
 	keyWordRight
 	keyJump    // Alt+1..9: the chat with that number (r is the digit)
 	keyUnread  // Alt+N: the next chat with unread messages
+	keyPin     // Alt+P: pin or unpin the current chat
 	keyKillEnd // Ctrl+K
 	keyHelp    // F1
 	keyTop     // scroll to the oldest line
@@ -88,6 +89,9 @@ func parseKeys(buf []byte) (keys []key, rest []byte) {
 					buf = buf[2:]
 				case c == 'n':
 					keys = append(keys, key{code: keyUnread})
+					buf = buf[2:]
+				case c == 'p':
+					keys = append(keys, key{code: keyPin})
 					buf = buf[2:]
 				case c == 'b':
 					keys = append(keys, key{code: keyWordLeft})
