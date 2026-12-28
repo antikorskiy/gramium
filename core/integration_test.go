@@ -14,19 +14,6 @@ import (
 	"gramium/internal/identity"
 )
 
-// eventually polls until check holds, or fails the test.
-func eventually(t *testing.T, what string, check func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(60 * time.Second)
-	for time.Now().Before(deadline) {
-		if check() {
-			return
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	t.Fatalf("timed out: %s", what)
-}
-
 func historyHas(n *Node, ref, part string) (Message, bool) {
 	msgs, err := n.GroupHistory(ref, 100)
 	if err != nil {
