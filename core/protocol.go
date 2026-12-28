@@ -21,6 +21,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 
+	"gramium/internal/identity"
 	"gramium/internal/pq"
 	"gramium/internal/safe"
 )
@@ -91,6 +92,9 @@ func (n *Node) HasSharedKey(identifier string) (bool, error) {
 
 // NewSharedKey creates and stores a key, returned as text to hand to the contact in person.
 func (n *Node) NewSharedKey(identifier string) (string, error) {
+	if n.readOnly() {
+		return "", ErrReadOnly
+	}
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return "", err
@@ -101,6 +105,9 @@ func (n *Node) NewSharedKey(identifier string) (string, error) {
 
 // SetSharedKey stores the key received from a contact. An empty code removes it.
 func (n *Node) SetSharedKey(identifier, code string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	c, err := n.FindContact(identifier)
 	if err != nil {
 		return err
@@ -128,9 +135,17 @@ type envelope struct {
 	Text string `json:"text"`
 	TTL  int64  `json:"ttl,omitempty"` // seconds until both sides delete it
 	Time int64  `json:"time,omitempty"`
+	// Move carries a signed identity move record (see rotate.go); Text is empty then.
+	Move json.RawMessage `json:"move,omitempty"`
 }
 
 func (e envelope) check() error {
+	if len(e.Move) > 0 {
+		if len(e.Move) > identity.MaxSize || e.Text != "" || len(e.ID) > 64 {
+			return errors.New("invalid move")
+		}
+		return nil
+	}
 	if e.Text == "" || len(e.Text) > MaxMessageSize || len(e.ID) > 64 || e.TTL < 0 || e.TTL > int64(safe.MaxTTL/time.Second) {
 		return errors.New("invalid message")
 	}
@@ -148,7 +163,7 @@ func (n *Node) envelopeFor(messageID int64, msgID, text string, sent time.Time) 
 }
 
 // extended reports whether the receiver must understand more than plain text.
-func (e envelope) extended() bool { return e.TTL > 0 }
+func (e envelope) extended() bool { return e.TTL > 0 || len(e.Move) > 0 }
 
 // SendResult describes a stored outgoing message. Reason explains why it is still queued.
 type SendResult struct {
@@ -214,6 +229,9 @@ func readMeta(r io.Reader) (*PeerMeta, error) {
 // SendMessage stores the message, then tries to deliver it. An undelivered message
 // stays queued and is retried; that is reported in SendResult, not as an error.
 func (n *Node) SendMessage(to string, data []byte, proto string) (SendResult, error) {
+	if n.readOnly() {
+		return SendResult{}, ErrReadOnly
+	}
 	//TOX DISABLED!!!
 	//
 	//if protocol == "tox" {
@@ -489,6 +507,7 @@ func (n *Node) outboxLoop() {
 			}(id)
 		}
 		round.Wait()
+		n.flushMoves()
 	}
 }
 
@@ -592,6 +611,9 @@ func (n *Node) receive(stream network.Stream, pid peer.ID) error {
 
 // store saves a checked incoming message once. remote is nil for mail.
 func (n *Node) store(pid peer.ID, remote *PeerMeta, env envelope) error {
+	if len(env.Move) > 0 {
+		return n.applyMove(pid, env.Move)
+	}
 	// Serialise storing, so a retried message cannot be inserted twice.
 	n.receiveMu.Lock()
 	defer n.receiveMu.Unlock()

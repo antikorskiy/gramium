@@ -157,6 +157,9 @@ func (n *Node) exec(total *int64, query string, args ...any) {
 // Cleanup removes what nothing refers to any more and compacts the database. It never
 // touches contacts you named, messages of existing chats, received files or backups.
 func (n *Node) Cleanup() (CleanupReport, error) {
+	if n.readOnly() {
+		return CleanupReport{}, ErrReadOnly
+	}
 	var r CleanupReport
 	n.DB.QueryRow("SELECT page_count * page_size FROM pragma_page_count, pragma_page_size").Scan(&r.DatabaseBefore)
 

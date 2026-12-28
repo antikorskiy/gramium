@@ -23,10 +23,14 @@ const (
 
 // Request opens a session.
 type Request struct {
-	Op    string   `json:"op"`
-	Group string   `json:"group"`
-	Token []byte   `json:"token,omitempty"` // invitation, for join
-	Have  []string `json:"have,omitempty"`
+	Op    string `json:"op"`
+	Group string `json:"group"`
+	Token []byte `json:"token,omitempty"` // invitation, for join
+	// Key and Sig are the pseudonym a new channel subscriber uses instead of its identity,
+	// and its signature over JoinMessage. Ignored for groups.
+	Key  []byte   `json:"key,omitempty"`
+	Sig  []byte   `json:"sig,omitempty"`
+	Have []string `json:"have,omitempty"`
 	// Buckets summarises the caller's events; see Log.Buckets.
 	Buckets []byte `json:"buckets,omitempty"`
 }
@@ -180,3 +184,8 @@ func Close(rw io.ReadWriter, events []Event, tick func()) error {
 
 // Refuse ends a session with a reason.
 func Refuse(w io.Writer, reason string) error { return write(w, batch{Error: reason}) }
+
+// JoinMessage is what a channel subscriber signs with its pseudonym to prove it owns it.
+func JoinMessage(group string, token []byte) []byte {
+	return append([]byte("gramium channel join|"+group+"|"), token...)
+}

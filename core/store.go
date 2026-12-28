@@ -167,6 +167,7 @@ func migrate(db *sql.DB) error {
 		"message_ttl (message_id INTEGER PRIMARY KEY, expires_at INTEGER NOT NULL)",
 		"contact_timers (contact_id INTEGER PRIMARY KEY, seconds INTEGER NOT NULL)",
 		"verified (peer_id TEXT PRIMARY KEY)",
+		"move_pending (contact_id INTEGER PRIMARY KEY, data BLOB NOT NULL, at INTEGER NOT NULL)",
 		"pinned (key TEXT PRIMARY KEY, pos INTEGER NOT NULL)",
 		"drafts (key TEXT PRIMARY KEY, text TEXT NOT NULL)",
 		"trust_log (id INTEGER PRIMARY KEY AUTOINCREMENT, peer_id TEXT NOT NULL, at INTEGER NOT NULL, event TEXT NOT NULL)",
@@ -174,6 +175,8 @@ func migrate(db *sql.DB) error {
 		"group_local (gid TEXT PRIMARY KEY, hidden INTEGER NOT NULL, leaving INTEGER NOT NULL)",
 		"group_invites (hash BLOB PRIMARY KEY, gid TEXT NOT NULL, expires INTEGER NOT NULL)",
 		"group_invite_keys (hash BLOB PRIMARY KEY, key BLOB NOT NULL)",
+		"chan_keys (gid TEXT PRIMARY KEY, key BLOB NOT NULL)",
+		"channel_subs (gid TEXT NOT NULL, peer BLOB NOT NULL, pseudo BLOB NOT NULL, PRIMARY KEY (gid, peer))",
 		"contact_mail (contact_id INTEGER PRIMARY KEY, seal_key BLOB NOT NULL, boxes TEXT NOT NULL)",
 		"mail_seen (peer TEXT NOT NULL, msg_id TEXT NOT NULL, received INTEGER NOT NULL, PRIMARY KEY (peer, msg_id))",
 		"relay_book (peer_id TEXT NOT NULL, relay TEXT NOT NULL, source TEXT NOT NULL, added INTEGER NOT NULL, ok INTEGER NOT NULL, fail INTEGER NOT NULL, last_ok INTEGER NOT NULL, PRIMARY KEY (peer_id, relay))",
@@ -407,6 +410,9 @@ func validateName(name string) error {
 
 // AddContact names a peer. peerID may be a bare ID, gramium:ID or a multiaddress ending in /p2p/ID.
 func (n *Node) AddContact(name, peerID, toxID string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	if err := validateName(name); err != nil {
 		return err
 	}
@@ -459,6 +465,9 @@ func (n *Node) AddContact(name, peerID, toxID string) error {
 
 // RemoveContact deletes a contact with its history, including queued messages.
 func (n *Node) RemoveContact(identifier string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	c, err := n.FindContact(identifier)
 	if err != nil {
 		return err
@@ -513,6 +522,9 @@ func (n *Node) RemoveContact(identifier string) error {
 
 // SetBlocked blocks or unblocks a contact or any peer ID.
 func (n *Node) SetBlocked(identifier string, blocked bool) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	c, err := n.FindContact(identifier)
 	if errors.Is(err, ErrContactNotFound) {
 		pid, decodeErr := peer.Decode(trimGramiumPrefix(identifier))
@@ -612,6 +624,11 @@ func (n *Node) History(identifier string, limit int) ([]Message, error) {
 	if err != nil {
 		return nil, err
 	}
+	return n.historyOf(c, limit)
+}
+
+// historyOf returns the last limit messages of a contact (limit -1: all), oldest first.
+func (n *Node) historyOf(c Contact, limit int) ([]Message, error) {
 	rows, err := n.DB.Query(`SELECT id, COALESCE(is_outgoing,0), COALESCE(message,''), COALESCE(timestamp,0), state
         FROM messages WHERE contact_id = ? ORDER BY id DESC LIMIT ?`, c.ID, limit)
 	if err != nil {

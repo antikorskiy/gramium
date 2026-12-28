@@ -152,6 +152,24 @@ func (c *cli) historyCommand(cmd, rest string, args []string) error {
 			c.println("[INFO] Compare it in person or in a call, then: /safety verified")
 		}
 
+	case "/markdown":
+		switch {
+		case len(args) == 1 && (args[0] == "on" || args[0] == "off"):
+			if err := node.SetUIMarkdown(args[0] == "on"); err != nil {
+				return err
+			}
+		case len(args) == 2 && args[0] == "spoilers" && (args[1] == "on" || args[1] == "off"):
+			if err := node.SetUISpoilers(args[1] == "on"); err != nil {
+				return err
+			}
+		case len(args) != 0:
+			return usage("/markdown [on|off] | spoilers on|off")
+		}
+		if app := c.app.Load(); app != nil {
+			app.SetMarkdown(node.UIMarkdown(), node.UISpoilers())
+		}
+		c.println("[INFO] Markup in messages:", yes(node.UIMarkdown()), "  spoilers shown:", yes(node.UISpoilers()))
+
 	case "/mouse":
 		if len(args) == 1 && (args[0] == "on" || args[0] == "off") {
 			if err := node.SetUIMouse(args[0] == "on"); err != nil {

@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"time"
@@ -24,16 +25,20 @@ import (
 )
 
 const (
-	Created = "GROUP_CREATED"
-	Joined  = "MEMBER_JOINED"
-	Left    = "MEMBER_LEFT"
-	Kicked  = "MEMBER_KICKED"
-	Posted  = "MESSAGE_CREATED"
-	Edited  = "MESSAGE_EDITED"
-	Deleted = "MESSAGE_DELETED"
-	Renamed = "GROUP_UPDATED"
-	Ranked  = "ROLE_CHANGED"
-	Welcome = "GROUP_WELCOME" // sets the welcome text shown to new members
+	Created  = "GROUP_CREATED"
+	Joined   = "MEMBER_JOINED"
+	Left     = "MEMBER_LEFT"
+	Kicked   = "MEMBER_KICKED"
+	Posted   = "MESSAGE_CREATED"
+	Edited   = "MESSAGE_EDITED"
+	Deleted  = "MESSAGE_DELETED"
+	Renamed  = "GROUP_UPDATED"
+	Ranked   = "ROLE_CHANGED"
+	Welcome  = "GROUP_WELCOME" // sets the welcome text shown to new members
+	Pinned   = "MESSAGE_PINNED"
+	Unpinned = "MESSAGE_UNPINNED"
+	Polled   = "POLL_CREATED"
+	Voted    = "POLL_VOTED"
 
 	KindChannel = "channel" // value of Body.Kind in the first event of a channel
 )
@@ -77,6 +82,10 @@ const (
 	// MaxSubscribers is the member limit of a channel.
 	MaxSubscribers = 300
 	MaxWelcome     = 1024
+	MaxQuestion    = 500
+	MaxOptionLen   = 100
+	MinOptions     = 2
+	MaxOptions     = 10
 	maxParents     = 16
 	maxControl     = 2000
 	maxEvents      = 50000
@@ -96,8 +105,10 @@ type Body struct {
 	Role    Role     `json:"role,omitempty"`
 	Name    string   `json:"name,omitempty"`
 	Text    string   `json:"text,omitempty"`
-	Target  string   `json:"target,omitempty"` // message concerned
-	Kind    string   `json:"kind,omitempty"`   // "channel" in the first event of a channel
+	Target  string   `json:"target,omitempty"`  // message concerned
+	Kind    string   `json:"kind,omitempty"`    // "channel" in the first event of a channel
+	Options []string `json:"options,omitempty"` // answers of a poll
+	Choice  int      `json:"choice,omitempty"`  // index of the chosen answer in a vote
 }
 
 // Event is a signed body. Its ID is the hash of the body, so a group ID also
@@ -216,7 +227,7 @@ func decode(e Event) (Body, error) {
 	if err := dec.Decode(&b); err != nil {
 		return b, fmt.Errorf("malformed event: %w", err)
 	}
-	if _, err := dec.Token(); err == nil {
+	if _, err := dec.Token(); err != io.EOF {
 		return b, errors.New("malformed event: trailing data")
 	}
 	if b.V != version {
@@ -294,6 +305,9 @@ func (l *Log) add(e Event, keep bool) (bool, error) {
 }
 
 func (l *Log) owner() []byte { return l.nodes[0].body.Author }
+
+// Owner is the key of the creator.
+func (l *Log) Owner() []byte { return l.owner() }
 
 // rights computes membership and rank of a key from the control events in set.
 // ok, if not nil, leaves out void events. A removal beats every join it did not precede.
@@ -383,6 +397,29 @@ func (l *Log) allowed(n node) error {
 		if author < Admin || len(b.Text) > MaxWelcome || !utf8.ValidString(b.Text) {
 			return deny
 		}
+	case Polled:
+		if !validPoll(b) {
+			return errors.New("a poll needs a question and 2-10 answers")
+		}
+		if l.Channel() {
+			// A vote would be signed by a subscriber and so expose who subscribes.
+			return errors.New("channels have no polls: their subscribers stay hidden")
+		}
+	case Voted:
+		if l.Channel() {
+			return deny
+		}
+		i, ok := l.index[b.Target]
+		if !ok || l.nodes[i].body.Type != Polled || !l.isBefore(i, n.parents) ||
+			b.Choice < 0 || b.Choice >= len(l.nodes[i].body.Options) {
+			return deny
+		}
+	case Pinned, Unpinned:
+		i, ok := l.index[b.Target]
+		if !ok || author < Moderator || !l.isBefore(i, n.parents) ||
+			l.nodes[i].body.Type != Posted && l.nodes[i].body.Type != Polled {
+			return deny
+		}
 	case Posted:
 		if !validText(b.Text) {
 			return errors.New("message must be 1-8192 bytes of UTF-8")
@@ -392,7 +429,8 @@ func (l *Log) allowed(n node) error {
 		}
 	case Edited, Deleted:
 		i, ok := l.index[b.Target]
-		if !ok || l.nodes[i].body.Type != Posted || !l.isBefore(i, n.parents) {
+		kind := l.nodes[i].body.Type
+		if !ok || kind != Posted && !(b.Type == Deleted && kind == Polled) || !l.isBefore(i, n.parents) {
 			return deny
 		}
 		own := bytes.Equal(l.nodes[i].body.Author, b.Author)
@@ -495,7 +533,9 @@ func (l *Log) need(n *node) Role {
 	switch n.body.Type {
 	case Joined, Kicked, Renamed, Welcome:
 		return Admin
-	case Posted, Edited:
+	case Pinned, Unpinned:
+		return Moderator
+	case Posted, Edited, Polled:
 		if l.Channel() {
 			return Moderator
 		}
@@ -597,7 +637,8 @@ type Entry struct {
 	Subject []byte
 	Role    Role
 	Time    time.Time
-	Text    string // message text, or the new name
+	Text    string   // message text, or the new name
+	Options []string // answers, for a poll
 	Edited  bool
 }
 
@@ -620,6 +661,8 @@ func (l *Log) Entries() []Entry {
 			}
 		case Deleted:
 			gone[b.Target] = true
+		case Pinned, Unpinned, Voted:
+			// shown through Pins and Votes
 		default:
 			text := b.Text
 			if b.Type == Created || b.Type == Renamed {
@@ -627,7 +670,7 @@ func (l *Log) Entries() []Entry {
 			}
 			at[n.id] = len(out)
 			out = append(out, Entry{ID: n.id, Type: b.Type, Author: b.Author, Subject: b.Subject,
-				Role: b.Role, Time: time.Unix(b.Time, 0), Text: text})
+				Role: b.Role, Time: time.Unix(b.Time, 0), Text: text, Options: b.Options})
 		}
 	}
 	return slices.DeleteFunc(out, func(e Entry) bool { return gone[e.ID] })
@@ -780,6 +823,98 @@ func (l *Log) Removal(key []byte) []Event {
 		if has[i] {
 			out = append(out, n.event)
 		}
+	}
+	return out
+}
+
+func validPoll(b *Body) bool {
+	if !validText(b.Text) || len(b.Text) > MaxQuestion || len(b.Options) < MinOptions || len(b.Options) > MaxOptions {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, o := range b.Options {
+		if o == "" || len(o) > MaxOptionLen || !utf8.ValidString(o) || seen[o] || strings.ContainsFunc(o, func(r rune) bool { return !unicode.IsPrint(r) }) {
+			return false
+		}
+		seen[o] = true
+	}
+	return true
+}
+
+// later orders two events: one that follows the other in the log wins; concurrent ones
+// are ordered by claimed time, then by ID, the same on every replica.
+func (l *Log) later(a, b int) bool {
+	if l.isBefore(b, l.nodes[a].parents) {
+		return true
+	}
+	if l.isBefore(a, l.nodes[b].parents) {
+		return false
+	}
+	if ta, tb := l.nodes[a].body.Time, l.nodes[b].body.Time; ta != tb {
+		return ta > tb
+	}
+	return l.nodes[a].id > l.nodes[b].id
+}
+
+// Votes counts the answers of a poll. Each member counts once, with the latest vote;
+// a vote written concurrently with its author's removal is void, one written before it stays.
+func (l *Log) Votes(poll string) []int {
+	at, ok := l.index[poll]
+	if !ok || l.nodes[at].body.Type != Polled {
+		return nil
+	}
+	v := l.compute()
+	counts := make([]int, len(l.nodes[at].body.Options))
+	latest := map[string]int{}
+	for i := range l.nodes {
+		b := &l.nodes[i].body
+		if !v.valid[i] || b.Type != Voted || b.Target != poll {
+			continue
+		}
+		if j, seen := latest[string(b.Author)]; !seen || l.later(i, j) {
+			latest[string(b.Author)] = i
+		}
+	}
+	for _, i := range latest {
+		counts[l.nodes[i].body.Choice]++
+	}
+	return counts
+}
+
+// Pins lists the pinned messages that still exist, the most recently pinned last.
+func (l *Log) Pins() []string {
+	v := l.compute()
+	last := map[string]int{}
+	gone := map[string]bool{}
+	for i := range l.nodes {
+		b := &l.nodes[i].body
+		if !v.valid[i] {
+			continue
+		}
+		switch b.Type {
+		case Deleted:
+			gone[b.Target] = true
+		case Pinned, Unpinned:
+			if j, seen := last[b.Target]; !seen || l.later(i, j) {
+				last[b.Target] = i
+			}
+		}
+	}
+	var at []int
+	for target, i := range last {
+		if l.nodes[i].body.Type == Pinned && !gone[target] {
+			at = append(at, i)
+		}
+	}
+	slices.SortFunc(at, func(a, b int) int {
+		if l.later(a, b) {
+			return 1
+		}
+		return -1
+	})
+	var out []string
+	for _, i := range at {
+		out = append(out, l.nodes[i].body.Target)
 	}
 	return out
 }

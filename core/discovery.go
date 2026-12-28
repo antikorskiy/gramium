@@ -285,6 +285,9 @@ func (n *Node) Enabled(feature string) bool {
 
 // SetDiscovery turns "lan" or "pex" on or off and restarts the network.
 func (n *Node) SetDiscovery(feature string, on bool) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	if feature != "lan" && feature != "pex" {
 		return errors.New("unknown discovery method")
 	}

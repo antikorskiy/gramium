@@ -369,3 +369,90 @@ func TestChannelLimitAndPlainGroups(t *testing.T) {
 		t.Fatal("unknown kind accepted")
 	}
 }
+
+func TestPoll(t *testing.T) {
+	owner, a, b, stranger := newUser(t), newUser(t), newUser(t), newUser(t)
+	l := group(t, owner, a, b)
+	poll := do(t, l, owner, Body{Type: Polled, Text: "Lunch?", Options: []string{"pizza", "sushi", "salad"}})
+	denied(t, l, owner, Body{Type: Polled, Text: "x", Options: []string{"only one"}})
+	denied(t, l, owner, Body{Type: Polled, Text: "x", Options: []string{"same", "same"}})
+	denied(t, l, owner, Body{Type: Polled, Text: "x", Options: []string{"a", ""}})
+	denied(t, l, stranger, Body{Type: Voted, Target: poll.ID(), Choice: 0})
+	denied(t, l, a, Body{Type: Voted, Target: poll.ID(), Choice: 3})
+	denied(t, l, a, Body{Type: Voted, Target: poll.ID(), Choice: -1})
+	denied(t, l, a, Body{Type: Voted, Target: "00", Choice: 0})
+	do(t, l, a, Body{Type: Voted, Target: poll.ID(), Choice: 1})
+	do(t, l, b, Body{Type: Voted, Target: poll.ID(), Choice: 1})
+	do(t, l, owner, Body{Type: Voted, Target: poll.ID(), Choice: 2})
+	if got := l.Votes(poll.ID()); !slices.Equal(got, []int{0, 2, 1}) {
+		t.Fatal(got)
+	}
+	// A second vote replaces the first.
+	do(t, l, b, Body{Type: Voted, Target: poll.ID(), Choice: 0})
+	if got := l.Votes(poll.ID()); !slices.Equal(got, []int{1, 1, 1}) {
+		t.Fatal(got)
+	}
+	// A vote cast before the author's removal stays, and a removed member cannot vote again.
+	do(t, l, owner, Body{Type: Kicked, Subject: a.pub})
+	denied(t, l, a, Body{Type: Voted, Target: poll.ID(), Choice: 0})
+	c := clone(t, l)
+	if got := c.Votes(poll.ID()); !slices.Equal(got, []int{1, 1, 1}) {
+		t.Fatal(got)
+	}
+	// Polls are entries, votes are not.
+	n := 0
+	for _, e := range c.Entries() {
+		if e.Type == Polled {
+			n++
+			if len(e.Options) != 3 {
+				t.Fatal(e.Options)
+			}
+		}
+		if e.Type == Voted {
+			t.Fatal("vote shown as entry")
+		}
+	}
+	if n != 1 {
+		t.Fatal(n)
+	}
+}
+
+func TestPins(t *testing.T) {
+	owner, mod, member := newUser(t), newUser(t), newUser(t)
+	l := group(t, owner, mod, member)
+	do(t, l, owner, Body{Type: Ranked, Subject: mod.pub, Role: Moderator})
+	m1 := do(t, l, member, Body{Type: Posted, Text: "one"})
+	m2 := do(t, l, member, Body{Type: Posted, Text: "two"})
+	denied(t, l, member, Body{Type: Pinned, Target: m1.ID()})
+	denied(t, l, mod, Body{Type: Pinned, Target: "00"})
+	do(t, l, mod, Body{Type: Pinned, Target: m1.ID()})
+	do(t, l, owner, Body{Type: Pinned, Target: m2.ID()})
+	if got := l.Pins(); len(got) != 2 {
+		t.Fatal(got)
+	}
+	do(t, l, mod, Body{Type: Unpinned, Target: m1.ID()})
+	if got := l.Pins(); len(got) != 1 || got[0] != m2.ID() {
+		t.Fatal(got)
+	}
+	// A deleted message leaves the pins.
+	do(t, l, owner, Body{Type: Deleted, Target: m2.ID()})
+	if got := l.Pins(); len(got) != 0 {
+		t.Fatal(got)
+	}
+	// Channels have no polls: a vote would show who subscribes.
+	ch := channel(t, owner, member)
+	denied(t, ch, member, Body{Type: Polled, Text: "q", Options: []string{"a", "b"}})
+	denied(t, ch, owner, Body{Type: Polled, Text: "q", Options: []string{"a", "b"}})
+}
+
+func TestDecodeRejectsTrailingBytes(t *testing.T) {
+	u := newUser(t)
+	l := New()
+	e := do(t, l, u, Body{Type: Created, Name: "x"})
+	// Garbage after the JSON object is refused even when it is signed.
+	body := append(append([]byte(nil), e.Body...), 'x')
+	sig := ed25519.Sign(u.priv, append([]byte(domain), body...))
+	if _, err := New().Add(Event{Body: body, Sig: sig}); err == nil {
+		t.Fatal("trailing bytes accepted")
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"gramium/internal/mdtext"
 	"gramium/internal/safe"
 )
 
@@ -172,6 +173,12 @@ func (a *App) body(w, h int) []cell {
 				who, style = "you", brightGreen
 			}
 			lines = append(lines, a.head(m.Time.Format("15:04"), sanitize(who), style, m.Mark))
+			if a.markdown {
+				for _, part := range mdtext.Render(m.Text, mdtext.Options{Width: w - 2, Color: a.color, Spoilers: a.spoilers}) {
+					lines = append(lines, cell{text: "  " + part, raw: true})
+				}
+				continue
+			}
 			for _, part := range wrap(sanitize(m.Text), w-2) {
 				lines = append(lines, cell{text: "  " + part})
 			}
@@ -383,6 +390,10 @@ func (a *App) render(w, h int) string {
 func sanitizeInput(rs []rune) string {
 	out := make([]rune, len(rs))
 	for i, r := range rs {
+		if r == '\n' {
+			out[i] = '⏎' // a line break typed with Alt+Enter
+			continue
+		}
 		if r < 0x20 || (r >= 0x7f && r < 0xa0) || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
 			r = ' '
 		}

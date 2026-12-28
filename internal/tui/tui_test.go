@@ -634,3 +634,16 @@ func TestPinKeyAndOrder(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestAltEnterIsNewline(t *testing.T) {
+	keys, rest := parseKeys([]byte("\x1b\r"))
+	if len(rest) != 0 || len(keys) != 1 || keys[0].code != keyRune || keys[0].r != '\n' {
+		t.Fatalf("%+v %q", keys, rest)
+	}
+}
+
+func TestSanitizeInputShowsLineBreak(t *testing.T) {
+	if got := sanitizeInput([]rune("a\nb")); got != "a⏎b" {
+		t.Fatalf("%q", got)
+	}
+}

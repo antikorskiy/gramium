@@ -50,6 +50,9 @@ func (n *Node) deleteMessages(where string, args ...any) (int64, error) {
 
 // DeleteMessage removes one message on this device only. An id of 0 means the last one.
 func (n *Node) DeleteMessage(identifier string, id int64) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	c, err := n.FindContact(identifier)
 	if err != nil {
 		return err
@@ -72,6 +75,9 @@ func (n *Node) DeleteMessage(identifier string, id int64) error {
 
 // ClearHistory removes every message with a contact on this device only.
 func (n *Node) ClearHistory(identifier string) (int64, error) {
+	if n.readOnly() {
+		return 0, ErrReadOnly
+	}
 	c, err := n.FindContact(identifier)
 	if err != nil {
 		return 0, err
@@ -154,6 +160,9 @@ func (n *Node) timer(contactID int64) (time.Duration, error) {
 
 // SetTimer applies to messages written from now on. The other side cannot be forced to delete.
 func (n *Node) SetTimer(identifier string, d time.Duration) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	if d != 0 && (d < safe.MinTTL || d > safe.MaxTTL) {
 		return errors.New("timer is out of range")
 	}
@@ -241,6 +250,9 @@ func (n *Node) Fingerprint(peerID string) (code, emoji string, verified bool) {
 }
 
 func (n *Node) SetVerified(identifier string, verified bool) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	c, err := n.FindContact(identifier)
 	if err != nil {
 		return err
@@ -272,6 +284,28 @@ func (n *Node) SetUIMouse(on bool) error {
 		value = "on"
 	}
 	return n.setSetting("ui_mouse", value)
+}
+
+// UIMarkdown reports whether the terminal UI renders Markdown, LaTeX and other markup.
+func (n *Node) UIMarkdown() bool { return n.setting("ui_markdown") != "off" }
+
+func (n *Node) SetUIMarkdown(on bool) error {
+	value := "off"
+	if on {
+		value = "on"
+	}
+	return n.setSetting("ui_markdown", value)
+}
+
+// UISpoilers reports whether ||spoilers|| are shown instead of hidden.
+func (n *Node) UISpoilers() bool { return n.setting("ui_spoilers") == "on" }
+
+func (n *Node) SetUISpoilers(on bool) error {
+	value := "off"
+	if on {
+		value = "on"
+	}
+	return n.setSetting("ui_spoilers", value)
 }
 
 // Bell reports whether incoming messages should ring the terminal.

@@ -31,6 +31,9 @@ func (n *Node) loadHeaders() error {
 
 // SetHeader adds or replaces one of your headers; an empty value removes it.
 func (n *Node) SetHeader(name, value string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	n.metaMu.Lock()
 	defer n.metaMu.Unlock()
 	list, err := safe.SetHeader(n.myMeta.Headers, name, value)
@@ -42,6 +45,9 @@ func (n *Node) SetHeader(name, value string) error {
 
 // ClearHeaders removes all of your headers.
 func (n *Node) ClearHeaders() error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	n.metaMu.Lock()
 	defer n.metaMu.Unlock()
 	return n.storeHeadersLocked(nil)

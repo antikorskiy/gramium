@@ -166,6 +166,8 @@ type App struct {
 	labelW     int // width of the prompt label
 	inputStart int // first input rune shown
 	mouse      bool
+	markdown   bool // render Markdown, LaTeX and other markup in messages
+	spoilers   bool // show ||spoilers||
 
 	// Commands are completed with Tab at the start of a line starting with /.
 	Commands []string
@@ -191,6 +193,7 @@ func New(backend Backend, color bool) *App {
 		refresh:   make(chan struct{}, 1),
 		done:      make(chan struct{}),
 		mouse:     true,
+		markdown:  true,
 		lastInput: time.Now(),
 	}
 }
@@ -199,6 +202,14 @@ func New(backend Backend, color bool) *App {
 func (a *App) SetMouse(on bool) {
 	a.mu.Lock()
 	a.mouse = on
+	a.mu.Unlock()
+	signal(a.redraw)
+}
+
+// SetMarkdown turns the rendering of markup in messages on or off, and shows or hides spoilers.
+func (a *App) SetMarkdown(on, spoilers bool) {
+	a.mu.Lock()
+	a.markdown, a.spoilers = on, spoilers
 	a.mu.Unlock()
 	signal(a.redraw)
 }
@@ -600,7 +611,12 @@ func (a *App) dispatch(k key) bool {
 		a.pasting = false
 	case keyEnter:
 		if a.pasting { // a pasted newline must not send
-			a.insert(' ')
+			// A pasted block of text stays multi-line, except in a prompt or a command.
+			if len(a.prompts) == 0 && !strings.HasPrefix(strings.TrimSpace(string(a.input)), "/") && a.markdown {
+				a.insert('\n')
+			} else {
+				a.insert(' ')
+			}
 			return false
 		}
 		if a.current == profileView && len(a.input) == 0 && asking == nil {
@@ -1016,6 +1032,9 @@ func (a *App) submit() {
 		return
 	}
 	command := strings.HasPrefix(text, "/")
+	if command && !strings.HasPrefix(text, "/send ") {
+		text = strings.Join(strings.Fields(text), " ") // a command is one line
+	}
 	if a.busy && (command || a.asking) {
 		if !a.warned { // the input is kept
 			a.warned = true

@@ -10,9 +10,14 @@ import (
 	"slices"
 	"time"
 
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/libp2p/go-libp2p/p2p/security/noise"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 
 	"gramium/internal/keyring"
 	"gramium/internal/safe"
@@ -30,7 +35,6 @@ const (
 	mailKeyKeep     = outboxTTL + 2*time.Hour
 	maxMailboxes    = 3
 	mailPerUser     = 100
-	mailPerSender   = 50
 	mailTotal       = 1000
 )
 
@@ -45,7 +49,6 @@ type mailReply struct {
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
 	ID    int64  `json:"id,omitempty"`
-	From  string `json:"from,omitempty"`
 	Blob  []byte `json:"blob,omitempty"`
 }
 
@@ -65,7 +68,16 @@ func readJSON(s network.Stream, v any) error {
 	return json.Unmarshal(data, v)
 }
 
-func mailContext(from, to string) []byte { return []byte("gramium mail|" + from + "|" + to) }
+// The sender is not part of the context: a mailbox must not learn it, and the
+// recipient learns it only from inside the sealed block (see sealedMail).
+func mailContext(to string) []byte { return []byte("gramium mail v2|" + to) }
+
+// sealedMail is what gets sealed: the sender's ID travels inside, covered by the
+// sender's signature, so the mailbox sees neither who wrote nor who may read it.
+type sealedMail struct {
+	From string          `json:"from"`
+	Env  json.RawMessage `json:"env"`
+}
 
 // mailRingLocked loads the sealing keys, creating them (or upgrading the single
 // key of older builds) on first use. The caller holds mailMu.
@@ -199,6 +211,9 @@ func (n *Node) loadMail() error {
 // SetMailbox adds or removes a saved contact from our mailboxes. Contacts learn
 // about it with our next message to them.
 func (n *Node) SetMailbox(identifier string, add bool) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	c, err := n.FindContact(identifier)
 	if err != nil {
 		return err
@@ -227,6 +242,9 @@ func (n *Node) SetMailbox(identifier string, add bool) error {
 func (n *Node) MailServe() bool { return n.setting("mail_serve") == "on" }
 
 func (n *Node) SetMailServe(on bool) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	value := "off"
 	if on {
 		value = "on"
@@ -278,6 +296,34 @@ func mailboxInfo(s string) (peer.AddrInfo, error) {
 
 // openMailbox connects to a mailbox node and opens a stream.
 func (n *Node) openMailbox(ctx context.Context, box string) (network.Stream, error) {
+	h, _, _ := n.network()
+	return n.openMailboxAs(ctx, h, box)
+}
+
+// throwaway builds a short-lived host with a random identity and the same
+// transport (direct or proxied) as the main one. It never listens.
+func (n *Node) throwaway() (host.Host, error) {
+	dial, err := proxyDial(n.Proxy())
+	if err != nil {
+		return nil, err
+	}
+	opts := []libp2p.Option{
+		libp2p.RandomIdentity,
+		libp2p.Security(noise.ID, noise.New),
+		libp2p.NoListenAddrs,
+		libp2p.EnableRelay(),
+	}
+	if dial != nil {
+		opts = append(opts, libp2p.Transport(proxyTransportConstructor(dial)))
+	} else {
+		opts = append(opts, libp2p.Transport(tcp.NewTCPTransport))
+	}
+	return libp2p.New(opts...)
+}
+
+// openMailboxAs connects to a mailbox node from h and opens a stream. Addresses
+// are looked up with the main host and copied over.
+func (n *Node) openMailboxAs(ctx context.Context, from host.Host, box string) (network.Stream, error) {
 	info, err := mailboxInfo(box)
 	if err != nil {
 		return nil, err
@@ -287,7 +333,10 @@ func (n *Node) openMailbox(ctx context.Context, box string) (network.Stream, err
 	}
 	h, kad, _ := n.network()
 	n.resolve(ctx, h, kad, Contact{Addr: box, PeerID: info.ID.String()}, info.ID)
-	s, err := h.NewStream(network.WithAllowLimitedConn(ctx, "mail"), info.ID, mailboxProtocol)
+	if from != h {
+		from.Peerstore().AddAddrs(info.ID, h.Peerstore().Addrs(info.ID), peerstore.TempAddrTTL)
+	}
+	s, err := from.NewStream(network.WithAllowLimitedConn(ctx, "mail"), info.ID, mailboxProtocol)
 	if err != nil {
 		return nil, err
 	}
@@ -309,7 +358,11 @@ func (n *Node) deposit(c Contact, env envelope) error {
 	if err := json.Unmarshal([]byte(list), &boxes); err != nil {
 		return err
 	}
-	plain, err := json.Marshal(env)
+	inner, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	plain, err := json.Marshal(sealedMail{From: n.PeerID.String(), Env: inner})
 	if err != nil {
 		return err
 	}
@@ -317,10 +370,17 @@ func (n *Node) deposit(c Contact, env envelope) error {
 	if err != nil {
 		return err
 	}
-	blob, err := seal.Seal(key, n.PrivKey.Sign, mailContext(n.PeerID.String(), c.PeerID), psk, plain)
+	blob, err := seal.Seal(key, n.PrivKey.Sign, mailContext(c.PeerID), psk, plain)
 	if err != nil {
 		return err
 	}
+	// Sealed sender: deposits come from a throwaway identity, so a mailbox cannot
+	// tell who writes to whom, nor link two deposits to one sender.
+	tmp, err := n.throwaway()
+	if err != nil {
+		return err
+	}
+	defer tmp.Close()
 	ctx, cancel := context.WithTimeout(n.ctx, DeliveryTimeout)
 	defer cancel()
 	err = errors.New("no mailbox answered")
@@ -328,7 +388,7 @@ func (n *Node) deposit(c Contact, env envelope) error {
 	// Every mailbox gets a copy: if one is gone for good, the others still hold the
 	// message. The recipient remembers message IDs, so copies show up once.
 	for _, box := range boxes {
-		s, openErr := n.openMailbox(ctx, box)
+		s, openErr := n.openMailboxAs(ctx, tmp, box)
 		if openErr != nil {
 			continue
 		}
@@ -376,7 +436,13 @@ func (n *Node) handleMailbox(s network.Stream) {
 	var err error
 	switch req.Op {
 	case "put":
-		if err = n.hold(remote.String(), req.To, req.Blob); err != nil {
+		// Senders are anonymous, so the limit is per recipient, not per connection.
+		if !n.mailLimit.Allow("to:"+req.To, time.Now()) {
+			err = errors.New("too many deposits")
+		} else {
+			err = n.hold(req.To, req.Blob)
+		}
+		if err != nil {
 			err = writeJSON(s, mailReply{Error: err.Error()})
 		} else {
 			err = writeJSON(s, mailReply{OK: true})
@@ -407,7 +473,7 @@ func (n *Node) handleMailbox(s network.Stream) {
 }
 
 // hold stores a message for one of our contacts.
-func (n *Node) hold(from, to string, blob []byte) error {
+func (n *Node) hold(to string, blob []byte) error {
 	if !n.MailServe() {
 		return errors.New("this node is not a mailbox")
 	}
@@ -417,20 +483,16 @@ func (n *Node) hold(from, to string, blob []byte) error {
 	if c, err := n.contactWhere("peer_id = ?", to); err != nil || c.Name == "" || c.Blocked {
 		return errors.New("no mailbox for this recipient")
 	}
-	if c, err := n.contactWhere("peer_id = ?", from); err == nil && c.Blocked {
-		return errors.New("refused")
-	}
 	n.dropOldMail()
-	var total, forUser, fromSender int
-	if err := n.DB.QueryRow(`SELECT COUNT(*), COALESCE(SUM(recipient = ?), 0), COALESCE(SUM(recipient = ? AND sender = ?), 0)
-        FROM mailbox`, to, to, from).Scan(&total, &forUser, &fromSender); err != nil {
+	var total, forUser int
+	if err := n.DB.QueryRow(`SELECT COUNT(*), COALESCE(SUM(recipient = ?), 0) FROM mailbox`, to).Scan(&total, &forUser); err != nil {
 		return err
 	}
-	if total >= mailTotal || forUser >= mailPerUser || fromSender >= mailPerSender {
+	if total >= mailTotal || forUser >= mailPerUser {
 		return errors.New("mailbox is full")
 	}
-	if _, err := n.DB.Exec("INSERT INTO mailbox (recipient, sender, blob, received) VALUES (?, ?, ?, ?)",
-		to, from, blob, time.Now().Unix()); err != nil {
+	if _, err := n.DB.Exec("INSERT INTO mailbox (recipient, sender, blob, received) VALUES (?, '', ?, ?)",
+		to, blob, time.Now().Unix()); err != nil {
 		return err
 	}
 	return n.save()
@@ -438,14 +500,14 @@ func (n *Node) hold(from, to string, blob []byte) error {
 
 // hand sends the recipient its messages, then an empty reply.
 func (n *Node) hand(s network.Stream, recipient string) error {
-	rows, err := n.DB.Query("SELECT id, sender, blob FROM mailbox WHERE recipient = ? ORDER BY id LIMIT 20", recipient)
+	rows, err := n.DB.Query("SELECT id, blob FROM mailbox WHERE recipient = ? ORDER BY id LIMIT 20", recipient)
 	if err != nil {
 		return err
 	}
 	var items []mailReply
 	for rows.Next() {
 		item := mailReply{OK: true}
-		if err := rows.Scan(&item.ID, &item.From, &item.Blob); err != nil {
+		if err := rows.Scan(&item.ID, &item.Blob); err != nil {
 			rows.Close()
 			return err
 		}
@@ -499,7 +561,7 @@ func (n *Node) fetchFrom(box string) error {
 		if item.ID == 0 {
 			break
 		}
-		err := n.openMail(item.From, item.Blob)
+		err := n.openMail(item.Blob)
 		if errors.Is(err, errKeepMail) {
 			continue // try again on the next round
 		}
@@ -526,44 +588,70 @@ func (n *Node) fetchFrom(box string) error {
 var errKeepMail = errors.New("message kept in the mailbox")
 
 // openMail decrypts one message, checks its author and age, and stores it once.
-func (n *Node) openMail(from string, blob []byte) error {
-	pid, err := peer.Decode(from)
-	if err != nil {
-		return err
-	}
-	c, err := n.contactWhere("peer_id = ?", pid.String())
-	known := err == nil && c.Name != ""
-	if c.Blocked {
-		return nil
-	}
-	if !known {
-		return errors.New("sender is not a contact")
-	}
-	public, err := pid.ExtractPublicKey()
-	if err != nil {
-		return err
-	}
+func (n *Node) openMail(blob []byte) error {
 	keys, err := n.mailKeys()
 	if err != nil {
 		return err
 	}
-	psk, err := n.sharedKey(pid.String())
+	contacts, err := n.Contacts()
 	if err != nil {
 		return err
 	}
+	// The sender is unknown until the block is open, and the shared key that
+	// protects it depends on the sender: try each contact. A block that opens
+	// under a key is bound to that contact; its signature is checked below.
 	var plain []byte
-	for _, private := range keys {
-		plain, err = seal.Open(private, func(msg, sig []byte) bool {
-			ok, err := public.Verify(msg, sig)
-			return ok && err == nil
-		}, mailContext(pid.String(), n.PeerID.String()), psk, blob)
-		if err == nil {
+	var digest, sig []byte
+	var pid peer.ID
+	var opened *sealedMail
+	for _, c := range contacts {
+		if c.Name == "" {
+			continue
+		}
+		cid, err := peer.Decode(c.PeerID)
+		if err != nil {
+			continue
+		}
+		psk, err := n.sharedKey(c.PeerID)
+		if err != nil {
+			continue
+		}
+		for _, private := range keys {
+			plain, err = seal.Open(private, func(msg, s []byte) bool {
+				digest, sig = msg, s
+				return true // checked once the sender is known
+			}, mailContext(n.PeerID.String()), psk, blob)
+			if err != nil {
+				continue
+			}
+			var sm sealedMail
+			if json.Unmarshal(plain, &sm) != nil || sm.From != c.PeerID {
+				plain = nil
+				continue
+			}
+			public, perr := cid.ExtractPublicKey()
+			if perr != nil {
+				plain = nil
+				continue
+			}
+			if ok, verr := public.Verify(digest, sig); verr != nil || !ok {
+				plain = nil
+				continue
+			}
+			pid, opened = cid, &sm
+			break
+		}
+		if opened != nil {
+			if c.Blocked {
+				return nil
+			}
 			break
 		}
 	}
-	if err != nil {
-		return err
+	if opened == nil {
+		return errors.New("mail is not from a contact")
 	}
+	plain = opened.Env
 	var env envelope
 	if err := json.Unmarshal(plain, &env); err != nil {
 		return err

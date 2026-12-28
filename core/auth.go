@@ -60,6 +60,8 @@ func DefaultAuthConfig() AuthConfig {
 type AuthManager struct {
 	config AuthConfig
 	dbPath string
+	// ReadOnly stops every save: the encrypted file on disk stays as it was.
+	ReadOnly bool
 
 	mu     sync.Mutex
 	unlock func()
@@ -426,7 +428,7 @@ func (am *AuthManager) Save() error {
 }
 
 func (am *AuthManager) saveLocked() error {
-	if am.db == nil || am.wiped {
+	if am.db == nil || am.wiped || am.ReadOnly {
 		return nil
 	}
 	plain, err := image(am.db)

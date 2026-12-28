@@ -36,6 +36,9 @@ func (n *Node) FilesDir() string { return filepath.Join(filepath.Dir(n.Cfg.DBPat
 // the outcome arrives as events. It needs a direct connection: public relays are too
 // limited for files.
 func (n *Node) SendFile(identifier, path string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return err

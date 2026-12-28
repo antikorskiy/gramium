@@ -25,6 +25,9 @@ The codebase contains commented fragments for the **Tox** protocol. Tox support 
 ### Messaging
 - Direct messages, queued and retried every 30 s for up to 7 days when the peer is offline, with delivery acknowledgements.
 - **Disappearing messages** (`/timer`), local **search** with filters (`from:`, `since:`, `before:`), **delete** and **clear**, **forward** (`/forward`), history integrity check (`/verify`).
+- **Read-only session** (`gramium -readonly`): for review and audit. Nothing is sent, received or saved; every command that changes data is refused; peers retry delivery later. Needs an existing account. Reading, search and `/export` work.
+- **Key rotation** (`/rotate`): prepares a new identity key; after a restart contacts receive a move record signed by both keys, switch to the new ID, keep the chat and must verify the safety number again. You leave all groups and channels; creators of groups cannot rotate.
+- **Export** (`/export <contact|#group|saved> [json|txt] [path]`): writes a chat as a PLAIN-TEXT file after a confirmation (mode 0600, no overwrite). There is no import: imported "incoming" messages could not be authenticated; use `/backup` to move data.
 - **Saved** chat (`/saved`): notes to yourself; nothing leaves the computer.
 - **Drafts** kept per chat across restarts (✎ marker; commands are never stored). **Pinned chats** (`/pin`, `/unpin`, Alt+P).
 - **Contacts**: local names that peers cannot change, block/unblock, per-peer rate limits, custom profile (`/setmeta`) and headers (`/header`, up to 20).
@@ -33,7 +36,9 @@ The codebase contains commented fragments for the **Tox** protocol. Tox support 
 
 ### Groups, files, offline delivery
 - **Groups** up to 50 members: signed append-only event log replicated between members, roles (creator, admin, moderator, member), invitation links (single use, 7 days, optionally bound to one peer), history for new members, rename, edit, delete, leave. No server and no group key.
-- **Channels** (`/channel`): like Telegram channels on the same signed log. Creator and admins manage; moderators act as editors (post, edit, delete); members are read-only subscribers. Welcome text shown first to new subscribers, up to 300 subscribers, invitation links as for groups. Subscribers sync only with editors and admins.
+- **Channels** (`/channel`): like Telegram channels on the same signed log. Creator and admins manage; moderators act as editors (post, edit, delete); members are read-only subscribers. Welcome text shown first to new subscribers, up to 300 subscribers, invitation links as for groups. Subscribers are hidden from each other: a subscriber gets a per-channel pseudonym, the log holds only pseudonyms, the UI shows a count, and only the staff node that took the subscription knows the identity. Subscribers join by invitation only.
+- **Polls and pins** in groups (not in channels, where a vote would expose the subscriber): `/group poll <group> <question> | <answer> | ...`, `/group vote`, `/group pin|unpin` (moderators and above pin). Votes are signed and visible to every member; they are not anonymous. A second vote replaces the first.
+- **Markup in messages** (terminal UI, `/markdown on|off`): Markdown (bold, italic, strikethrough, `code`, fenced code blocks, headings, lists, task lists, quotes, rules, tables, links shown with their address), `++underline++`, `==highlight==`, `||spoilers||` (hidden as blocks; `/markdown spoilers on`), BBCode (`[b]`, `[i]`, `[u]`, `[s]`, `[code]`, `[spoiler]`, `[url=..]`) and basic HTML tags (`<b>`, `<i>`, `<u>`, `<s>`, `<code>`, `<br>`). **LaTeX math** in `$..$`, `\(..\)`, `$$..$$`, `\[..\]` is converted to Unicode (Greek letters, operators, relations, arrows, super/subscripts, fractions, roots, accents, `\mathbb`, matrices and cases); what is not understood stays as written. Alt+Enter or a pasted block makes a multi-line message. Text is sent as typed; only the receiver renders it, and all control characters are removed first.
 - **File transfer** up to 100 MiB over a direct connection, to a contact or a group; received files are stored encrypted (`/files`).
 - **Mailboxes**: a contact's always-on node holds sealed messages for you (X25519 + ML-KEM-1024, signed). Sealing keys rotate every 3 days. Messages are left in every mailbox you listed and kept at most 7 days.
 
@@ -50,6 +55,7 @@ The codebase contains commented fragments for the **Tox** protocol. Tox support 
 - Modes: `speed` (default) and `anonymity` (needs a proxy; no inbound connections) via `/switch`.
 
 ### Censorship resistance
+- **Tor** (`/tor [port|off]`): points Gramium at a local Tor client (SOCKS5, 9050 or 9150). Tor is not bundled. I2P is not supported.
 - **Proxy** (`/proxy`): SOCKS5 and HTTP(S) CONNECT; outbound-only, relays carry inbound traffic.
 - **Bridges** (`gramium bridge`, `/bridge`): obfuscated-stream or TLS+WebSocket transports, chains of 1–5 hops, decoy site for probes. See below.
 - **Relay book** (`/relays`): fallback relays collected per contact and used when direct dialing fails. See below.
@@ -71,7 +77,7 @@ The codebase contains commented fragments for the **Tox** protocol. Tox support 
 - By default Gramium joins the public libp2p DHT. `/bootstrap public off` separates it; this is not access control.
 - `/purge`, the kill password and `/cleanup` cannot guarantee erasure on SSDs, snapshots or backups.
 
-Protocol and threat model: [docs/SECURITY.md](docs/SECURITY.md).
+Protocol and threat model: [docs/SECURITY.md](docs/SECURITY.md). Planned privacy features (cover traffic, key rotation, several devices): [docs/DESIGN-privacy.md](docs/DESIGN-privacy.md).
 
 ---
 
@@ -212,9 +218,10 @@ In a chat, a line without `/` is sent as a message. A line starting with `/` is 
 | `/safety [verified\|unverify]` | Compare safety numbers |
 | `/qr [text\|addr <n>]` | QR code of your ID, any text or an address |
 | `/sendfile <name\|#group> <path>` | Send a file |
+| `/markdown [on\|off]`, `/markdown spoilers on\|off` | Render markup and LaTeX in messages; show spoilers |
 | `/files [open <name>]` | Received files (stored encrypted) |
 | `/group create\|list\|invite\|join\|add\|remove\|role\|rename\|edit\|del\|info\|leave` | Group chats |
-| `/channel create <name> [contact]...\|list\|welcome [#channel] <text\|off>` | Channels; `/channel info\|invite\|join\|add\|remove\|role\|rename\|edit\|del\|leave` work as in `/group` (moderator = editor, member = subscriber) |
+| `/channel create <name>\|list\|welcome [#channel] <text\|off>` | Channels; `/channel info\|invite\|join\|add\|remove\|role\|rename\|edit\|del\|leave` work as in `/group` (moderator = editor; subscribers join by invitation and stay hidden) |
 | `/mailbox add\|remove\|serve\|rotate\|list` | Offline delivery; `rotate` starts a new sealing key now (it also rotates every 3 days) |
 | `/saved` | A private chat with yourself for notes: nothing leaves your computer; pinned by default |
 | `/pin [chat]`, `/unpin [chat]` | Pin a chat to the top of the list (★); Alt+P does it for the open chat |

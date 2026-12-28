@@ -2,10 +2,14 @@ package main
 
 import (
 	"errors"
+	"net"
+	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"gramium/internal/link"
+	"gramium/internal/safe"
 )
 
 // loopback reports an address that only works on this computer.
@@ -106,6 +110,8 @@ const groupUsage = `/group create <name> [contact]... | list | join <link>
   /group invite <group> [contact|id]   (with a contact or ID: only they can use it)
   /group add|remove <group> <contact>
   /group role <group> <contact> member|moderator|admin
+  /group poll <group> <question> | <answer> | <answer> ...   2-10 answers; votes are visible to members
+  /group vote <group> <id> <number>   /group pin|unpin <group> <id>   (pin: moderators and above)
   /group rename <group> <name>
   /group edit <group> <id> <text> | del <group> <id>
   In a group chat <group> is left out.`
@@ -119,11 +125,14 @@ func (c *cli) channel(rest string) error {
 		if len(args) == 0 {
 			return usage(channelUsage)
 		}
-		g, err := c.node.CreateChannel(args[0], args[1:])
+		if len(args) != 1 {
+			return usage(channelUsage)
+		}
+		g, err := c.node.CreateChannel(args[0], nil)
 		if err != nil {
 			return err
 		}
-		c.println("[OK] Created channel #" + clean(g.Name) + ". You are the owner; add editors with /group role, subscribers with /group invite.")
+		c.println("[OK] Created channel #" + clean(g.Name) + ". You are the owner; add editors with /group role, subscribers with /group invite (they stay hidden).")
 		return nil
 	case "list":
 		groups, err := c.node.Groups()
@@ -165,9 +174,10 @@ func (c *cli) channel(rest string) error {
 	return c.group(rest) // info, invite, join, add, remove, role, rename, edit, del, leave
 }
 
-const channelUsage = `/channel create <name> [contact...] | list | welcome [#channel] <text|off>
+const channelUsage = `/channel create <name> | list | welcome [#channel] <text|off>
   other: /channel info|invite|join|add|remove|role|rename|edit|del|leave work as /group does
-  roles: member = subscriber (reads), moderator = editor (posts, deletes), admin (also manages subscribers)`
+  roles: moderator = editor (posts, deletes), admin (also invites, removes subscribers)
+  subscribers join by invitation only and stay hidden: nobody sees who else reads; no polls in channels`
 
 func (c *cli) group(rest string) error {
 	node := c.node
@@ -234,6 +244,7 @@ func (c *cli) group(rest string) error {
 		c.println("#"+clean(g.Name), "id", g.ID)
 		if g.Channel {
 			c.println("[INFO] Channel: moderators, admins and the creator post; everyone else reads")
+			c.printf("[INFO] %d subscribers (hidden; only the staff node that took a subscription knows who)\n", g.Subscribers)
 		}
 		if g.Welcome != "" {
 			c.println("Welcome:", clean(g.Welcome))
@@ -272,6 +283,20 @@ func (c *cli) group(rest string) error {
 		err = node.SetRole(ref, args[0], args[1])
 	case sub == "rename" && len(args) == 1:
 		err = node.RenameGroup(ref, args[0])
+	case sub == "poll" && strings.Contains(rest, "|"):
+		parts := strings.Split(rest, "|")
+		for i := range parts {
+			parts[i] = strings.TrimSpace(parts[i])
+		}
+		err = node.CreatePoll(ref, unquote(parts[0]), parts[1:])
+	case sub == "vote" && len(args) == 2:
+		n, convErr := strconv.Atoi(args[1])
+		if convErr != nil {
+			return usage(groupUsage)
+		}
+		err = node.VotePoll(ref, args[0], n)
+	case (sub == "pin" || sub == "unpin") && len(args) == 1:
+		err = node.PinMessage(ref, args[0], sub == "pin")
 	case sub == "edit" && len(args) >= 2:
 		id, text := cut(rest)
 		err = node.ChangeGroupMessage(ref, id, text)
@@ -340,6 +365,113 @@ func (c *cli) files(args []string) error {
 	}
 	for _, name := range names {
 		c.println("  " + clean(name))
+	}
+	return nil
+}
+
+// export writes a chat to a plain-text file after a warning.
+func (c *cli) export(args []string) error {
+	if len(args) == 0 || len(args) > 3 {
+		return usage("/export <contact|#group|saved> [json|txt] [path]")
+	}
+	format, path := "txt", ""
+	for _, a := range args[1:] {
+		if a == "json" || a == "txt" {
+			format = a
+		} else {
+			path = unquote(a)
+		}
+	}
+	data, title, err := c.node.ExportChat(args[0], format)
+	if err != nil {
+		return err
+	}
+	if path == "" {
+		name := strings.Map(func(r rune) rune {
+			if r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '-' {
+				return r
+			}
+			return '_'
+		}, strings.TrimPrefix(title, "#"))
+		if len(name) > 40 {
+			name = name[:40]
+		}
+		path = "gramium-export-" + name + "." + format
+	}
+	answer, askErr := c.con.Ask("The file will NOT be encrypted and anyone with access to it can read the chat. Write "+path+"? (y/N): ", false)
+	if askErr != nil || !strings.EqualFold(answer, "y") {
+		return askErr
+	}
+	if _, statErr := os.Stat(path); statErr == nil {
+		return errors.New("the file exists; choose another path")
+	}
+	if err := safe.WriteFile(path, data, 0o600); err != nil {
+		return err
+	}
+	c.println("[OK] Wrote", path, "("+strconv.Itoa(len(data))+" bytes)")
+	return nil
+}
+
+// tor points the proxy at a local Tor client. Gramium does not bundle Tor.
+func (c *cli) tor(args []string) error {
+	if len(args) > 1 {
+		return usage("/tor [port|off]")
+	}
+	port := "9050" // the Tor daemon; Tor Browser uses 9150
+	if len(args) == 1 {
+		if args[0] == "off" {
+			cur := c.node.Proxy()
+			if !strings.HasPrefix(cur, "socks5://127.0.0.1:") {
+				return errors.New("the current proxy is not a local Tor client; use /proxy off")
+			}
+			if err := c.node.SetProxy(""); err != nil {
+				return err
+			}
+			c.println("[OK] Tor disabled; connections are direct now")
+			return nil
+		}
+		if n, err := strconv.Atoi(args[0]); err != nil || n < 1 || n > 65535 {
+			return usage("/tor [port|off]")
+		}
+		port = args[0]
+	}
+	addr := "127.0.0.1:" + port
+	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		return errors.New("no Tor client answers on " + addr + ". Start Tor (daemon: 9050, Tor Browser: 9150) and retry")
+	}
+	conn.Close()
+	if err := c.node.SetProxy("socks5://" + addr); err != nil {
+		return err
+	}
+	c.println("[OK] Everything goes through Tor at", addr)
+	c.println("[INFO] Gramium uses TCP only, which Tor carries. Inbound connections are off: contacts reach you through relays, so delivery is slower.")
+	c.println("[INFO] Connect by IP bootstrap addresses (/bootstrap); /dns addresses are skipped through a proxy.")
+	c.println("[WARN] Tor hides your IP, not your peer ID: contacts and relays still see the same ID. Use /switch anonymity for the strictest settings.")
+	return nil
+}
+
+// rotate prepares a new identity key after a confirmation.
+func (c *cli) rotate() error {
+	if c.node.PendingRotation() {
+		return errors.New("a rotation is already prepared: restart Gramium to finish it")
+	}
+	c.println("[WARN] This replaces your identity key and so your peer ID. After the restart:")
+	c.println("  - contacts get a move record signed by both keys and switch to the new ID, but must verify your safety number again;")
+	c.println("  - you leave every group and channel you joined (their IDs contain member keys): you must be invited again;")
+	c.println("  - groups and channels you created block the rotation;")
+	c.println("  - people who have not yet processed the move cannot reach you until they come online.")
+	answer, err := c.con.Ask("Prepare a new identity? (yes/N): ", false)
+	if err != nil || answer != "yes" {
+		return err
+	}
+	left, err := c.node.RotateIdentity()
+	if err != nil {
+		return err
+	}
+	c.println("[OK] Prepared. RESTART Gramium now to switch to the new identity.")
+	if len(left) > 0 {
+		c.println("[INFO] You will leave:", strings.Join(left, ", "))
 	}
 	return nil
 }

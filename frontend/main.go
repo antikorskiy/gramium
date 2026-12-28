@@ -12,12 +12,13 @@ import (
 var version = "dev"
 
 type options struct {
-	proxy   string
-	dataDir string
-	mode    string
-	plain   bool
-	port    int
-	restore string
+	proxy    string
+	dataDir  string
+	mode     string
+	plain    bool
+	port     int
+	restore  string
+	readOnly bool
 }
 
 func main() {
@@ -31,6 +32,7 @@ func main() {
 	plain := flag.Bool("plain", false, "line-by-line interface instead of the full-screen one")
 	port := flag.Int("port", 0, "fixed listening port, for running your own bootstrap node")
 	restore := flag.String("restore", "", "create the account from an encrypted backup file (only in an empty data directory)")
+	readOnly := flag.Bool("readonly", false, "view-only session: nothing is sent, received, saved or changed (for review and audit)")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 	if *showVersion {
@@ -38,7 +40,7 @@ func main() {
 		return
 	}
 
-	opts := options{port: *port, plain: *plain, restore: *restore, proxy: *proxy, dataDir: *dataDir, mode: core.ModeSpeed}
+	opts := options{port: *port, plain: *plain, restore: *restore, proxy: *proxy, dataDir: *dataDir, mode: core.ModeSpeed, readOnly: *readOnly}
 	if *anonymity {
 		opts.mode = core.ModeAnonymity
 	}

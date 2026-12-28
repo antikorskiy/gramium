@@ -87,6 +87,9 @@ func parseKeys(buf []byte) (keys []key, rest []byte) {
 				case c >= '1' && c <= '9':
 					keys = append(keys, key{code: keyJump, r: rune(c)})
 					buf = buf[2:]
+				case c == '\r' || c == '\n': // Alt+Enter: a new line in the message
+					keys = append(keys, key{code: keyRune, r: '\n'})
+					buf = buf[2:]
 				case c == 'n':
 					keys = append(keys, key{code: keyUnread})
 					buf = buf[2:]

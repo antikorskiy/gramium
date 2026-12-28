@@ -105,12 +105,24 @@ welcome text with a signed event, and new members see it first. Rules are enforc
 post by modifying their client, and a post by an editor demoted concurrently is voided on every replica. Up to 300 members.
 Subscribers synchronise only with moderators and above, so they do not connect to each other.
 
+**Hidden subscribers.** A subscriber is not in the log under its identity. When joining with an invitation it generates a
+per-channel Ed25519 pseudonym and proves possession by signing the invitation token (`gramium channel join|<group>|<token>`).
+The staff node that redeems the invitation writes `MEMBER_JOINED` for the pseudonym and stores `peer -> pseudonym` in a
+private table (`channel_subs`, never replicated). Subscribers see in the log only staff keys and anonymous pseudonyms, and the
+UI shows only a count. A pseudonym is unrelated across channels. Subscribers cannot be added by name; only by invitation.
+Staff identify a caller by its connection, map it to the pseudonym, and push new events to subscribers (the staff node that
+took the subscription dials them); subscribers also pull from staff. Removing a subscriber kicks its pseudonym; the removal is
+delivered once, then the private entry is deleted. Editors are real identities: promoting a subscriber (`/group role`) adds the identity as staff.
+Polls are disabled in channels, because a vote is a signed event and would expose its author.
+
 Limits, plainly:
-- The log is shared: every subscriber receives the member list and so sees the peer IDs of all other subscribers. Channels do not hide subscribers from each other.
-- Editors and admins connect to every subscriber and see their IP addresses (use a proxy or a bridge).
+- The staff node that took a subscription knows who the subscriber is (peer ID, IP address). Other staff know only the pseudonym. Admins and editors are visible to all.
+- A pseudonym is stable, so subscribers can be tracked as "the same reader" inside one channel by anyone who sees the log; they cannot be tied to an identity.
+- If the subscriber's identity key rotates, the channel must be joined again (`/rotate` lists such channels).
+- Editors and admins connect to subscribers and see their IP addresses (use a proxy or a bridge).
 - New subscribers receive the whole history. Invitation links are bearer secrets: a channel is not "public" in the sense of open join by name; there is no directory and no search.
 - Authorship is signed and provable (no deniability); there are no anonymous posts.
-- Large channels load their editors: each sync round contacts every subscriber, once a minute.
+- Large channels load the staff node that took the subscriptions: each round dials every subscriber it knows.
 
 ## Mailboxes
 
@@ -245,3 +257,31 @@ Bridges are custom and **unaudited**; not tested against real DPI (TSPU, GFW).
 ## Relay book
 
 Per contact, up to 8 relays are kept (`relay_book`): ones the contact advertises in its metadata, ones seen in its addresses, ones you add. When a direct dial fails, up to 5 are tried (contact's list first, then relays that worked for others), each for 15 s. A contact is untrusted: advertised relays with loopback, private or link-local addresses are dropped, so a contact cannot make you probe your LAN. A relay sees that you and the contact talk (both peer IDs, timing, sizes), not the content. A contact who advertises hostile relays can only make delivery slower or route it through a node it controls; content stays protected by the second layer.
+
+## Polls, pins, export, Tor
+
+- **Polls.** A vote is a signed event readable by every member, so polls are not anonymous. A vote written before its author's removal stays; one written concurrently with it is void. One vote per member counts, the latest. Channels have no polls.
+- **Pins.** Moderators and above pin; the order is causal, ties by claimed time and ID, the same on every replica.
+- **Export.** `/export` writes the chat unencrypted. Anyone who can read the file reads the chat. Text is stripped of control characters, so an exported file cannot carry terminal escapes from a hostile peer.
+- **Tor.** `/tor` uses a Tor client you run (SOCKS5 on localhost). It hides your IP address from contacts and relays; your peer ID stays the same, so linking by ID still works. Inbound connections are off; delivery goes through relays. Not tested here against a real Tor network.
+
+## Read-only session
+
+`gramium -readonly` opens an existing account without writing: the database is never saved, no background work runs (no retries, sync, expiry), incoming message, file, mailbox and group streams are refused, and every operation that sends or changes data returns an error. The host still joins the network, so your presence and IP address are visible as usual. Peers retry delivery for up to 7 days. The kill password still works. A schema migration or backup of an older database is the only write that can happen on open.
+
+## Key rotation
+
+`/rotate` prepares a new key; the switch happens at the next start. A move record (`internal/identity`: old and new key both sign, 180 days) goes to every contact from the new identity and is retried until delivered. A contact accepts it only if both signatures verify, the sender is one of the two keys, and the old key belongs to a contact. It then replaces the peer ID, keeps the chat, clears the verified mark and writes a trust-log line. A thief of the old key alone cannot move you (the new key must sign too) but can send their own move to a key of their choice first, which is why verification restarts after any move. Group creators cannot rotate; everyone else leaves their groups.
+
+## Sealed sender in mailboxes
+
+Deposits come from a throwaway libp2p identity (new random key per deposit, same transport/proxy as the node). A mailbox sees only the recipient, size and time. It does not learn the sender and cannot link two deposits. The sender's ID and signature are inside the sealed block; the recipient tries its contacts' shared keys, then verifies the signature. Consequences: mailboxes cannot block individual senders; limits are per recipient (100 messages, 60 deposits/min). The sender's IP address is still visible to the mailbox unless a proxy/bridge is used. Wire format changed (context `gramium mail v2`); old blobs are not readable.
+
+## Markup and LaTeX rendering
+
+Markdown, BBCode, HTML tags and LaTeX (`internal/mdtext`, `internal/texmath`) are rendered by the receiving terminal UI only. The wire format is unchanged
+plain text. Before rendering, every control and format character except the line break is removed (no escape sequences, no bidi overrides), so the
+only escapes in the output are the colour codes the renderer itself writes. Nothing is fetched or run: links and images are shown as text with their
+address, never opened automatically. Input is capped (16 KiB, lines over 4 KiB get no inline markup, nesting limited) and both packages are fuzzed.
+A link label can differ from its address, so the address is always shown next to it. Spoilers hide text from a glance, not from anyone with the log.
+Search, export and backups use the original text.

@@ -213,6 +213,9 @@ func (n *Node) RelayCounts() (map[string]int, int) {
 
 // AddRelay adds a relay by hand, e.g. one a friend gave you.
 func (n *Node) AddRelay(identifier, relay string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	c, err := n.FindContact(identifier)
 	if err != nil {
 		return err
@@ -237,6 +240,9 @@ func (n *Node) AddRelay(identifier, relay string) error {
 
 // RemoveRelay deletes a relay from a contact's list.
 func (n *Node) RemoveRelay(identifier, relay string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	c, err := n.FindContact(identifier)
 	if err != nil {
 		return err

@@ -49,13 +49,61 @@ type Group struct {
 	Name    string
 	Role    grouplog.Role // ours
 	Members []GroupMember
-	Channel bool   // only moderators and above post; the others read
-	Welcome string // shown to new members
+	Channel bool // only moderators and above post; the others read
+	// Subscribers counts the readers of a channel. Their keys are hidden: the log holds
+	// only a per-channel pseudonym for each, so nobody but the staff node that took the
+	// subscription can tell who they are, and it keeps that list private.
+	Subscribers int
+	Welcome     string // shown to new members
 }
 
 // ---- keys ----
 
 func (n *Node) groupKey() ([]byte, error) { return n.PrivKey.GetPublic().Raw() }
+
+// ---- hidden subscribers ----
+
+// chanKey is the pseudonym this node uses as a subscriber of a channel, or nil.
+func (n *Node) chanKey(gid string) crypto.PrivKey {
+	var blob []byte
+	if n.DB.QueryRow("SELECT key FROM chan_keys WHERE gid = ?", gid).Scan(&blob) != nil {
+		return nil
+	}
+	k, err := crypto.UnmarshalPrivateKey(blob)
+	if err != nil {
+		return nil
+	}
+	return k
+}
+
+// signer returns the key this node acts with inside l, and its public half. In a
+// channel a subscriber acts under its pseudonym; staff act under their identity.
+func (n *Node) signer(l *grouplog.Log) (crypto.PrivKey, []byte, error) {
+	own, err := n.groupKey()
+	if err != nil {
+		return nil, nil, err
+	}
+	if l != nil && l.Channel() && l.State().Role(own) == grouplog.None {
+		if k := n.chanKey(l.ID()); k != nil {
+			raw, err := k.GetPublic().Raw()
+			return k, raw, err
+		}
+	}
+	return n.PrivKey, own, nil
+}
+
+// logKey maps a calling peer to its key in the log: the pseudonym it subscribed with,
+// unless the peer is itself in the log (staff).
+func (n *Node) logKey(l *grouplog.Log, peer []byte) []byte {
+	if !l.Channel() || l.State().Role(peer) != grouplog.None {
+		return peer
+	}
+	var pseudo []byte
+	if n.DB.QueryRow("SELECT pseudo FROM channel_subs WHERE gid = ? AND peer = ?", l.ID(), peer).Scan(&pseudo) == nil {
+		return pseudo
+	}
+	return peer
+}
 
 func peerKey(pid peer.ID) ([]byte, error) {
 	public, err := pid.ExtractPublicKey()
@@ -141,12 +189,12 @@ func (n *Node) visible() ([]*grouplog.Log, error) {
 	if err := n.loadGroups(); err != nil {
 		return nil, err
 	}
-	key, err := n.groupKey()
-	if err != nil {
-		return nil, err
-	}
 	var out []*grouplog.Log
 	for gid, l := range n.groups {
+		_, key, err := n.signer(l)
+		if err != nil {
+			return nil, err
+		}
 		if l.State().Role(key) != grouplog.None && !n.groupFlag(gid, "hidden") {
 			out = append(out, l)
 		}
@@ -182,7 +230,15 @@ func (n *Node) find(ref string) (*grouplog.Log, error) {
 func (n *Node) describe(l *grouplog.Log) Group {
 	state := l.State()
 	g := Group{ID: l.ID(), Name: state.Name, Channel: state.Channel, Welcome: state.Welcome}
+	_, mine, _ := n.signer(l)
 	for _, m := range state.Members {
+		if state.Channel && m.Role < grouplog.Moderator {
+			g.Subscribers++
+			if bytes.Equal(m.Key, mine) {
+				g.Role = m.Role
+			}
+			continue
+		}
 		id, name := n.keyLabel(m.Key)
 		if id == n.PeerID.String() {
 			g.Role = m.Role
@@ -243,12 +299,12 @@ func (n *Node) memberKey(identifier string) ([]byte, error) {
 // write signs events on top of a group, stores them and starts replication.
 // Callers hold groupMu.
 func (n *Node) write(l *grouplog.Log, bodies ...grouplog.Body) error {
-	key, err := n.groupKey()
+	priv, key, err := n.signer(l)
 	if err != nil {
 		return err
 	}
 	for _, b := range bodies {
-		e, err := l.Append(b, key, n.PrivKey.Sign)
+		e, err := l.Append(b, key, priv.Sign)
 		if err != nil {
 			return err
 		}
@@ -278,16 +334,25 @@ func (n *Node) change(ref string, bodies ...grouplog.Body) error {
 
 // CreateGroup starts a group owned by this node and adds the contacts.
 func (n *Node) CreateGroup(name string, contacts []string) (Group, error) {
+	if n.readOnly() {
+		return Group{}, ErrReadOnly
+	}
 	return n.createGroup(name, "", contacts)
 }
 
 // CreateChannel starts a channel: only moderators and above post, subscribers read.
 func (n *Node) CreateChannel(name string, contacts []string) (Group, error) {
+	if n.readOnly() {
+		return Group{}, ErrReadOnly
+	}
 	return n.createGroup(name, grouplog.KindChannel, contacts)
 }
 
 // SetWelcome sets the text new members see; empty removes it. Admins and the creator can.
 func (n *Node) SetWelcome(ref, text string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	if len(text) > grouplog.MaxWelcome || safe.Text(text, grouplog.MaxWelcome) != text {
 		return fmt.Errorf("the welcome text must be printable text of at most %d bytes", grouplog.MaxWelcome)
 	}
@@ -297,6 +362,9 @@ func (n *Node) SetWelcome(ref, text string) error {
 func (n *Node) createGroup(name, kind string, contacts []string) (Group, error) {
 	limit := grouplog.MaxMembers
 	if kind == grouplog.KindChannel {
+		if len(contacts) > 0 {
+			return Group{}, errors.New("subscribers join a channel by invitation, so that nobody learns who they are")
+		}
 		limit = grouplog.MaxSubscribers
 	}
 	var keys [][]byte
@@ -343,6 +411,9 @@ func (n *Node) createGroup(name, kind string, contacts []string) (Group, error) 
 
 // SetMember adds or removes a member.
 func (n *Node) SetMember(ref, identifier string, add bool) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	key, err := n.memberKey(identifier)
 	if err != nil {
 		return err
@@ -351,11 +422,26 @@ func (n *Node) SetMember(ref, identifier string, add bool) error {
 	if add {
 		kind = grouplog.Joined
 	}
-	return n.change(ref, grouplog.Body{Type: kind, Subject: key})
+	n.groupMu.Lock()
+	defer n.groupMu.Unlock()
+	l, err := n.find(ref)
+	if err != nil {
+		return err
+	}
+	if l.Channel() {
+		if add {
+			return errors.New("subscribers join a channel by invitation; editors are added with /group role")
+		}
+		key = n.logKey(l, key) // a subscriber is known by its pseudonym
+	}
+	return n.write(l, grouplog.Body{Type: kind, Subject: key})
 }
 
 // SetRole changes a member's role; only the creator can.
 func (n *Node) SetRole(ref, identifier, role string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	r, err := grouplog.ParseRole(role)
 	if err != nil {
 		return err
@@ -364,14 +450,48 @@ func (n *Node) SetRole(ref, identifier, role string) error {
 	if err != nil {
 		return err
 	}
-	return n.change(ref, grouplog.Body{Type: grouplog.Ranked, Subject: key, Role: r})
+	n.groupMu.Lock()
+	defer n.groupMu.Unlock()
+	l, err := n.find(ref)
+	if err != nil {
+		return err
+	}
+	if l.Channel() {
+		// Staff appear in the log under their identity; subscribers never do.
+		_, mine, err := n.signer(l)
+		if err != nil {
+			return err
+		}
+		if l.State().Role(mine) != grouplog.Owner {
+			return errors.New("only the creator can change roles")
+		}
+		in := l.State().Role(key) != grouplog.None
+		switch {
+		case r >= grouplog.Moderator && !in:
+			return n.write(l, grouplog.Body{Type: grouplog.Joined, Subject: key},
+				grouplog.Body{Type: grouplog.Ranked, Subject: key, Role: r})
+		case r < grouplog.Moderator:
+			if !in {
+				return nil
+			}
+			// A plain member with a real key would show who reads: staff are removed instead.
+			return n.write(l, grouplog.Body{Type: grouplog.Kicked, Subject: key})
+		}
+	}
+	return n.write(l, grouplog.Body{Type: grouplog.Ranked, Subject: key, Role: r})
 }
 
 func (n *Node) RenameGroup(ref, name string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	return n.change(ref, grouplog.Body{Type: grouplog.Renamed, Name: name})
 }
 
 func (n *Node) SendGroup(ref, text string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	return n.change(ref, grouplog.Body{Type: grouplog.Posted, Text: text})
 }
 
@@ -380,7 +500,7 @@ func target(l *grouplog.Log, prefix string) (string, error) {
 	prefix = strings.ToLower(strings.TrimPrefix(prefix, "#"))
 	var found []string
 	for _, e := range l.Entries() {
-		if e.Type == grouplog.Posted && len(prefix) >= 4 && strings.HasPrefix(e.ID, prefix) {
+		if (e.Type == grouplog.Posted || e.Type == grouplog.Polled) && len(prefix) >= 4 && strings.HasPrefix(e.ID, prefix) {
 			found = append(found, e.ID)
 		}
 	}
@@ -393,6 +513,9 @@ func target(l *grouplog.Log, prefix string) (string, error) {
 // ChangeGroupMessage edits a message, or deletes it when text is empty.
 // Deleting hides it; replicas keep the signed event.
 func (n *Node) ChangeGroupMessage(ref, id, text string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	n.groupMu.Lock()
 	defer n.groupMu.Unlock()
 	l, err := n.find(ref)
@@ -410,15 +533,80 @@ func (n *Node) ChangeGroupMessage(ref, id, text string) error {
 	return n.write(l, b)
 }
 
-// LeaveGroup leaves a group. The creator instead removes everybody.
-func (n *Node) LeaveGroup(ref string) error {
+// CreatePoll posts a poll with 2-10 answers. In a channel only editors and admins can.
+func (n *Node) CreatePoll(ref, question string, options []string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
+	return n.change(ref, grouplog.Body{Type: grouplog.Polled, Text: question, Options: options})
+}
+
+// VotePoll votes for answer number choice (1-based) of a poll; voting again changes the vote.
+// Votes are signed events that every member can read: a poll is not secret.
+func (n *Node) VotePoll(ref, id string, choice int) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	n.groupMu.Lock()
 	defer n.groupMu.Unlock()
 	l, err := n.find(ref)
 	if err != nil {
 		return err
 	}
-	key, err := n.groupKey()
+	full, err := target(l, id)
+	if err != nil {
+		return err
+	}
+	return n.write(l, grouplog.Body{Type: grouplog.Voted, Target: full, Choice: choice - 1})
+}
+
+// PinMessage pins or unpins a message or poll. Moderators and above can.
+func (n *Node) PinMessage(ref, id string, pin bool) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
+	n.groupMu.Lock()
+	defer n.groupMu.Unlock()
+	l, err := n.find(ref)
+	if err != nil {
+		return err
+	}
+	full, err := target(l, id)
+	if err != nil {
+		return err
+	}
+	kind := grouplog.Unpinned
+	if pin {
+		kind = grouplog.Pinned
+	}
+	return n.write(l, grouplog.Body{Type: kind, Target: full})
+}
+
+// pollText renders a poll with its answers and, when votes is not nil, the counts.
+func pollText(e grouplog.Entry, votes []int) string {
+	var b strings.Builder
+	b.WriteString("[poll] " + e.Text)
+	for i, o := range e.Options {
+		fmt.Fprintf(&b, "\n  %d) %s", i+1, o)
+		if votes != nil && i < len(votes) {
+			fmt.Fprintf(&b, "  (%d)", votes[i])
+		}
+	}
+	return b.String()
+}
+
+// LeaveGroup leaves a group. The creator instead removes everybody.
+func (n *Node) LeaveGroup(ref string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
+	n.groupMu.Lock()
+	defer n.groupMu.Unlock()
+	l, err := n.find(ref)
+	if err != nil {
+		return err
+	}
+	_, key, err := n.signer(l)
 	if err != nil {
 		return err
 	}
@@ -490,8 +678,28 @@ func (n *Node) GroupHistory(ref string, limit int) ([]Message, error) {
 		}
 		out = append(out, Message{Group: l.ID(), Ref: "welcome", Sender: "welcome", Text: w, Time: first, State: StateDelivered})
 	}
+	// Pinned messages come first, as the pinned block of the group.
+	for _, id := range l.Pins() {
+		for _, e := range entries {
+			if e.ID == id {
+				m := n.message(l.ID(), e)
+				if e.Type == grouplog.Polled {
+					m.Text = pollText(e, l.Votes(e.ID))
+				}
+				m.Ref, m.Text = "pinned", "[pinned "+e.ID[:8]+"] "+m.Text
+				out = append(out, m)
+			}
+		}
+	}
 	for _, e := range entries[max(len(entries)-limit, 0):] {
-		out = append(out, n.message(l.ID(), e))
+		if l.Channel() && (e.Type == grouplog.Joined || e.Type == grouplog.Left || e.Type == grouplog.Kicked) {
+			continue // subscribers are not shown, not even as pseudonyms
+		}
+		m := n.message(l.ID(), e)
+		if e.Type == grouplog.Polled {
+			m.Text = pollText(e, l.Votes(e.ID))
+		}
+		out = append(out, m)
 	}
 	return out, nil
 }
@@ -618,6 +826,9 @@ func parseInvite(text string) (invite, error) {
 
 // JoinGroup redeems an invitation. The inviter must be online.
 func (n *Node) JoinGroup(link string) (Group, error) {
+	if n.readOnly() {
+		return Group{}, ErrReadOnly
+	}
 	in, err := parseInvite(link)
 	if err != nil {
 		return Group{}, err
@@ -632,6 +843,13 @@ func (n *Node) JoinGroup(link string) (Group, error) {
 			h.Peerstore().AddAddrs(info.ID, info.Addrs, peerstore.TempAddrTTL)
 		}
 	}
+	// For a channel this key replaces our identity in the log; for a group it is dropped.
+	pseudo, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		return Group{}, err
+	}
+	n.joinKeys.Store(in.gid, pseudo)
+	defer n.joinKeys.Delete(in.gid)
 	if err := n.callGroup(in.gid, in.pid, grouplog.OpJoin, in.token); err != nil {
 		return Group{}, fmt.Errorf("could not join: %w", err)
 	}
@@ -728,7 +946,7 @@ func (r *replica) Add(events []grouplog.Event) error {
 	}
 	if stored {
 		// Added again after leaving: show the group.
-		if key, err := r.n.groupKey(); err == nil {
+		if _, key, err := r.n.signer(l); err == nil {
 			if role := l.State().Role(key); role != grouplog.None && role != grouplog.Owner && r.n.groupFlag(r.gid, "hidden") {
 				if err := r.n.setGroupFlags(r.gid, false, false); err != nil {
 					return err
@@ -753,11 +971,33 @@ func (r *replica) commit() error {
 		return err
 	}
 	l := r.pending
-	if l.Len() == 0 || l.State().Role(key) == grouplog.None || l.State().Role(r.peerKey) == grouplog.None {
+	if l.Len() == 0 || l.State().Role(r.peerKey) == grouplog.None {
 		return errors.New("not a member of the group")
+	}
+	// A channel knows us only by the pseudonym we joined with.
+	var pseudo crypto.PrivKey
+	if l.State().Role(key) == grouplog.None {
+		if v, ok := n.joinKeys.Load(r.gid); ok && l.Channel() {
+			pk := v.(crypto.PrivKey)
+			if raw, err := pk.GetPublic().Raw(); err == nil && l.State().Role(raw) != grouplog.None {
+				pseudo = pk
+			}
+		}
+		if pseudo == nil {
+			return errors.New("not a member of the group")
+		}
 	}
 	if n.groups[r.gid] != nil {
 		return nil // another session was quicker
+	}
+	if pseudo != nil {
+		blob, err := crypto.MarshalPrivateKey(pseudo)
+		if err != nil {
+			return err
+		}
+		if _, err := n.DB.Exec("INSERT OR REPLACE INTO chan_keys (gid, key) VALUES (?, ?)", r.gid, blob); err != nil {
+			return err
+		}
 	}
 	for _, e := range l.Missing(nil) {
 		if err := n.storeEvent(r.gid, e); err != nil {
@@ -774,7 +1014,11 @@ func (r *replica) announce() {
 	var events []Event
 	n.groupMu.Lock()
 	l := n.groups[r.gid]
-	key, err := n.groupKey()
+	var key []byte
+	var err error
+	if l != nil {
+		_, key, err = n.signer(l)
+	}
 	if l != nil && err == nil {
 		switch {
 		case r.pending != nil && l == r.pending:
@@ -787,10 +1031,13 @@ func (r *replica) announce() {
 			events = append(events, Event{Kind: EventNotice, Text: "[WARN] You are no longer in the group #" + l.State().Name})
 		default:
 			for _, e := range l.Entries() {
-				if e.Type != grouplog.Posted || !slices.Contains(r.fresh, e.ID) {
+				if e.Type != grouplog.Posted && e.Type != grouplog.Polled || !slices.Contains(r.fresh, e.ID) {
 					continue
 				}
 				msg := n.message(r.gid, e)
+				if e.Type == grouplog.Polled {
+					msg.Text = pollText(e, nil)
+				}
 				if msg.Outgoing {
 					continue
 				}
@@ -829,6 +1076,11 @@ func (n *Node) callGroup(gid string, pid peer.ID, op string, token []byte) error
 	if err != nil {
 		return err
 	}
+	n.groupMu.Lock()
+	if l := n.groups[gid]; l != nil {
+		r.peerKey = n.logKey(l, key) // a channel subscriber is known by its pseudonym
+	}
+	n.groupMu.Unlock()
 	h, kad, _ := n.network()
 	c, err := n.contactWhere("peer_id = ?", pid.String())
 	if err != nil {
@@ -853,7 +1105,16 @@ func (n *Node) callGroup(gid string, pid peer.ID, op string, token []byte) error
 	if err != nil {
 		return err
 	}
-	if err := grouplog.Call(secure, grouplog.Request{Op: op, Group: gid, Token: token}, r, extend); err != nil {
+	req := grouplog.Request{Op: op, Group: gid, Token: token}
+	if v, ok := n.joinKeys.Load(gid); ok && op == grouplog.OpJoin {
+		k := v.(crypto.PrivKey)
+		if raw, err := k.GetPublic().Raw(); err == nil {
+			if sig, err := k.Sign(grouplog.JoinMessage(gid, token)); err == nil {
+				req.Key, req.Sig = raw, sig
+			}
+		}
+	}
+	if err := grouplog.Call(secure, req, r, extend); err != nil {
 		return err
 	}
 	if err := r.commit(); err != nil {
@@ -882,30 +1143,55 @@ func (n *Node) handleGroup(stream network.Stream) {
 	stream.Close()
 }
 
-// redeem uses up an invitation and adds the peer. Callers hold groupMu.
-func (n *Node) redeem(l *grouplog.Log, token, key []byte) error {
+// redeem uses up an invitation and adds the peer. It returns the key the peer has in
+// the log: its identity in a group, a pseudonym of its own choosing in a channel.
+// Callers hold groupMu.
+func (n *Node) redeem(l *grouplog.Log, req grouplog.Request, key []byte) ([]byte, error) {
+	token := req.Token
 	hash := sha256.Sum256(token)
 	var expires int64
 	err := n.DB.QueryRow("SELECT expires FROM group_invites WHERE hash = ? AND gid = ?", hash[:], l.ID()).Scan(&expires)
 	if err != nil || time.Now().Unix() > expires {
-		return errors.New("invalid or expired invitation")
+		return nil, errors.New("invalid or expired invitation")
 	}
 	var bound []byte
 	if err := n.DB.QueryRow("SELECT key FROM group_invite_keys WHERE hash = ?", hash[:]).Scan(&bound); err == nil && !bytes.Equal(bound, key) {
-		return errors.New("invitation is for someone else") // stays valid for its owner
+		return nil, errors.New("invitation is for someone else") // stays valid for its owner
 	}
-	if l.State().Role(key) == grouplog.None {
+	switch {
+	case l.State().Role(key) != grouplog.None:
+		// Already in the log (a group member, or staff of a channel).
+	case l.Channel():
+		pub, err := crypto.UnmarshalEd25519PublicKey(req.Key)
+		if err != nil {
+			return nil, errors.New("a channel needs a subscriber key")
+		}
+		if ok, err := pub.Verify(grouplog.JoinMessage(l.ID(), token), req.Sig); err != nil || !ok {
+			return nil, errors.New("bad proof of the subscriber key")
+		}
+		if l.State().Role(req.Key) != grouplog.None {
+			return nil, errors.New("subscriber key in use")
+		}
+		if err := n.write(l, grouplog.Body{Type: grouplog.Joined, Subject: req.Key}); err != nil {
+			return nil, err
+		}
+		// The only place where a subscriber's identity and pseudonym meet; never replicated.
+		if _, err := n.DB.Exec("INSERT OR REPLACE INTO channel_subs (gid, peer, pseudo) VALUES (?, ?, ?)", l.ID(), key, req.Key); err != nil {
+			return nil, err
+		}
+		key = req.Key
+	default:
 		if err := n.write(l, grouplog.Body{Type: grouplog.Joined, Subject: key}); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if _, err := n.DB.Exec("DELETE FROM group_invite_keys WHERE hash = ?", hash[:]); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := n.DB.Exec("DELETE FROM group_invites WHERE hash = ?", hash[:]); err != nil {
-		return err
+		return nil, err
 	}
-	return n.save()
+	return key, n.save()
 }
 
 func (n *Node) serveGroup(stream network.Stream, pid peer.ID) error {
@@ -934,10 +1220,6 @@ func (n *Node) serveGroup(stream network.Stream, pid peer.ID) error {
 	if err != nil {
 		return err
 	}
-	mine, err := n.groupKey()
-	if err != nil {
-		return err
-	}
 	r, err := n.replica(req.Group, theirs)
 	if err != nil {
 		return err
@@ -951,11 +1233,12 @@ func (n *Node) serveGroup(stream network.Stream, pid peer.ID) error {
 			return refuse()
 		}
 		n.groupMu.Lock()
-		err := n.redeem(n.groups[req.Group], req.Token, theirs)
+		eff, err := n.redeem(n.groups[req.Group], req, theirs)
 		n.groupMu.Unlock()
 		if err != nil {
 			return refuse()
 		}
+		r.peerKey = eff
 	case grouplog.OpSync:
 		if r.pending != nil {
 			// A group we do not know is accepted from saved contacts only.
@@ -966,13 +1249,16 @@ func (n *Node) serveGroup(stream network.Stream, pid peer.ID) error {
 		}
 		n.groupMu.Lock()
 		l := n.groups[req.Group]
-		member := l.State().Role(theirs) != grouplog.None
-		inside := l.State().Role(mine) != grouplog.None
+		eff := n.logKey(l, theirs) // a channel subscriber is known by its pseudonym
+		_, mine, serr := n.signer(l)
+		member := l.State().Role(eff) != grouplog.None
+		inside := serr == nil && l.State().Role(mine) != grouplog.None
 		var removal []grouplog.Event
 		if !member {
-			removal = l.Removal(theirs)
+			removal = l.Removal(eff)
 		}
 		n.groupMu.Unlock()
+		r.peerKey = eff
 		switch {
 		case !member && len(removal) > 0:
 			return grouplog.Close(secure, removal, extend)
@@ -998,6 +1284,7 @@ func (n *Node) syncGroups() {
 		gid     string
 		pid     peer.ID
 		leaving bool
+		forget  []byte // a removed subscriber that has now been told
 	}
 	var jobs []job
 	n.groupMu.Lock()
@@ -1006,23 +1293,45 @@ func (n *Node) syncGroups() {
 		n.emit(Event{Kind: EventWarning, Text: "failed to load groups: " + safe.Text(err.Error(), 150)})
 		return
 	}
-	mine, err := n.groupKey()
 	for gid, l := range n.groups {
 		state := l.State()
 		leaving := n.groupFlag(gid, "leaving")
+		_, mine, err := n.signer(l)
 		if err != nil || state.Role(mine) == grouplog.None && !leaving {
 			continue
 		}
-		// In a channel readers talk only to moderators and above: it keeps load off the
-		// subscribers and hides their addresses from each other.
-		readerOfChannel := state.Channel && state.Role(mine) < grouplog.Moderator
 		for _, m := range state.Members {
-			if readerOfChannel && m.Role < grouplog.Moderator {
+			// In a channel everybody talks only to moderators and above. Subscribers are
+			// pseudonyms with no address, and they never learn about each other.
+			if state.Channel && m.Role < grouplog.Moderator {
 				continue
 			}
 			if pid, err := keyPeer(m.Key); err == nil && pid != n.PeerID {
-				jobs = append(jobs, job{gid, pid, leaving})
+				jobs = append(jobs, job{gid, pid, leaving, nil})
 			}
+		}
+		// Staff that took subscriptions push to their subscribers; nobody else knows them.
+		if state.Channel && state.Role(mine) >= grouplog.Moderator {
+			rows, err := n.DB.Query("SELECT peer, pseudo FROM channel_subs WHERE gid = ?", gid)
+			if err != nil {
+				continue
+			}
+			for rows.Next() {
+				var peerRaw, pseudo []byte
+				if rows.Scan(&peerRaw, &pseudo) != nil {
+					continue
+				}
+				pid, err := keyPeer(peerRaw)
+				if err != nil {
+					continue
+				}
+				j := job{gid: gid, pid: pid}
+				if state.Role(pseudo) == grouplog.None {
+					j.forget = peerRaw
+				}
+				jobs = append(jobs, j)
+			}
+			rows.Close()
 		}
 	}
 	n.groupMu.Unlock()
@@ -1038,9 +1347,19 @@ func (n *Node) syncGroups() {
 		go func() {
 			defer func() { <-slots; wg.Done() }()
 			// Unreachable members are normal; the next round tries again.
-			if n.callGroup(j.gid, j.pid, grouplog.OpSync, nil) == nil && j.leaving {
+			if n.callGroup(j.gid, j.pid, grouplog.OpSync, nil) != nil {
+				return
+			}
+			switch {
+			case j.leaving:
 				n.groupMu.Lock()
 				if n.setGroupFlags(j.gid, true, false) == nil {
+					n.save()
+				}
+				n.groupMu.Unlock()
+			case j.forget != nil:
+				n.groupMu.Lock()
+				if _, err := n.DB.Exec("DELETE FROM channel_subs WHERE gid = ? AND peer = ?", j.gid, j.forget); err == nil {
 					n.save()
 				}
 				n.groupMu.Unlock()

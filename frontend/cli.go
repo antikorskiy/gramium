@@ -70,6 +70,9 @@ const helpText = `
     /timer [off|30s|5m|2h|7d]    disappearing messages in this chat
     /safety [verified|unverify|history]  compare the safety number; history shows what is recorded
     /bridge [<line>...|off]      reach the network through bridges (censorship); several lines = several hops
+    /rotate                            new identity key; contacts follow automatically (needs a restart)
+    /tor [port|off]                    route everything through a local Tor client (SOCKS5, default 127.0.0.1:9050)
+    /export <contact|#group|saved> [json|txt] [path]   save a chat as a PLAIN-TEXT file
     /relays [<contact> [add|remove <multiaddr>]]   fallback relays kept per contact (used when direct paths are blocked)
     /saved                       your private notes chat (nothing leaves this computer)
     /pin [chat] | /unpin [chat]  pin a chat to the top (Alt+P in the chat)
@@ -82,6 +85,8 @@ const helpText = `
     /privacy [minimal|normal]    hide client version and system from contacts
     /bell [on|off]               notification sound for new messages
     /mouse [on|off]              mouse in the terminal UI: click chats, wheel scrolls
+    /markdown [on|off]           render markup in messages (see below); /markdown spoilers on|off
+    (Alt+Enter or a pasted block makes a new line in a message)
     (in the console, name the contact first: /delete bob 5, /timer bob 1h)
 
   GROUPS (up to 50 members, signed replicated history)
@@ -91,7 +96,13 @@ const helpText = `
     /group role <group> <contact> member|moderator|admin
     /group rename|info|leave <group>
     /group edit <group> <id> <text>     /group del <group> <id>
-    /channel create <name> [contact]... | list | welcome [#channel] <text|off>   channels: editors post, subscribers read
+    /group poll <group> <question> | <answer> | <answer>...   /group vote <group> <id> <n>   /group pin|unpin <group> <id>
+    /channel create <name> | list | welcome [#channel] <text|off>   channels: editors post, subscribers read
+
+  MARKUP in messages (shown by the terminal UI; the text is sent as written)
+    **bold** *italic* ~~strike~~ ++underline++ ==mark== ||spoiler|| # heading  code: text in backticks (three for a block)
+    - list  1. list  - [x] task  > quote  --- rule  | table | rows |  [text](url)  <b>..</b>  [b]..[/b]
+    math: $x^2$  \(\alpha\)  $$\frac{a}{b}$$  \[\sum_{i=1}^n i\]  (Greek, operators, fractions, roots, matrices)
 
   OFFLINE DELIVERY
     /mailbox add|remove <contact>  let their node hold messages for you
@@ -545,6 +556,13 @@ func RunCLI(opts options) int {
 	dbPath := filepath.Join(dir, "encrypted-gramium.db")
 	c := &cli{in: bufio.NewReader(os.Stdin), auth: core.NewAuthManager(dbPath), color: color}
 	c.con = plainConsole{c}
+	if opts.readOnly {
+		if opts.restore != "" || !c.auth.AuthMetaExists() {
+			fmt.Println("[ERROR] -readonly needs an existing account and cannot restore or create one")
+			return 1
+		}
+		c.auth.ReadOnly = true
+	}
 
 	// Save and remove the plaintext working copy on Ctrl+C, kill or terminal close.
 	var running atomic.Pointer[core.Node]
@@ -619,6 +637,9 @@ func RunCLI(opts options) int {
 		clearScreen()
 	}
 	banner(color)
+	if opts.readOnly {
+		fmt.Println("[INFO] Read-only session: nothing is sent, received, saved or changed. Peers retry delivery later.")
+	}
 	fmt.Println("[INFO] Opening database and starting the network...")
 
 	node, err := core.NewNode(&core.Config{
@@ -629,6 +650,7 @@ func RunCLI(opts options) int {
 		Version:  version,
 		OnEvent:  c.onEvent,
 		Auth:     c.auth,
+		ReadOnly: opts.readOnly,
 	}, password)
 	if err != nil {
 		fmt.Printf("[ERROR] Startup failed: %v\n", err)
@@ -688,6 +710,7 @@ func (c *cli) runTUI() error {
 	app := tui.New(c, c.color)
 	app.Commands = commandNames
 	app.SetMouse(c.node.UIMouse())
+	app.SetMarkdown(c.node.UIMarkdown(), c.node.UISpoilers())
 	c.con = app
 	c.warnNetwork()
 	app.Print(tui.Dim, "Add a contact: /add <name> <id>   Proxy: /proxy   All commands: /help")
@@ -756,8 +779,14 @@ func usage(text string) error {
 	return errors.New("usage: " + text)
 }
 
+// readOnlyBlocked are the commands that change data on this computer and are not covered by the core guards.
+var readOnlyBlocked = map[string]bool{"/purge": true, "/changepass": true, "/killpass": true}
+
 func (c *cli) run(cmd, rest string) (quit bool, err error) {
 	node := c.node
+	if node.ReadOnly() && readOnlyBlocked[cmd] {
+		return false, core.ErrReadOnly
+	}
 	args := strings.Fields(rest)
 	// Inside a chat the contact may be left out.
 	current := c.con.Current()
@@ -809,6 +838,15 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 
 	case "/proxy":
 		return false, c.proxy(args)
+
+	case "/export":
+		return false, c.export(args)
+
+	case "/tor":
+		return false, c.tor(args)
+
+	case "/rotate":
+		return false, c.rotate()
 
 	case "/me":
 		m := node.GetMyMeta()
@@ -888,7 +926,7 @@ func (c *cli) run(cmd, rest string) (quit bool, err error) {
 	case "/lan", "/pex":
 		return false, c.discoveryCommand(cmd, args)
 
-	case "/search", "/delete", "/clear", "/timer", "/safety", "/bell", "/mouse", "/padding", "/privacy", "/diag", "/lock", "/forward", "/saved", "/pin", "/unpin", "/killpass", "/cleanup", "/bridge", "/relays":
+	case "/search", "/delete", "/clear", "/timer", "/safety", "/bell", "/mouse", "/markdown", "/padding", "/privacy", "/diag", "/lock", "/forward", "/saved", "/pin", "/unpin", "/killpass", "/cleanup", "/bridge", "/relays":
 		return false, c.historyCommand(cmd, rest, args)
 
 	case "/bootstrap":
@@ -1413,6 +1451,6 @@ func (c *cli) warnNetwork() {
 
 // commandNames are completed with Tab.
 var commandNames = []string{"/add", "/addr", "/backup", "/bridge", "/relays", "/cleanup", "/diag", "/killpass", "/pin", "/saved", "/unpin", "/forward", "/lock", "/padding", "/privacy", "/bell", "/block", "/bootstrap", "/changepass", "/clear", "/decryptdb",
-	"/delete", "/files", "/group", "/channel", "/header", "/help", "/history", "/ip", "/key", "/lan", "/list", "/mailbox",
-	"/me", "/metrics", "/mouse", "/pex", "/ping", "/proxy", "/purge", "/qr", "/remove", "/search", "/send", "/sendfile",
+	"/delete", "/export", "/tor", "/rotate", "/files", "/group", "/channel", "/header", "/help", "/history", "/ip", "/key", "/lan", "/list", "/mailbox",
+	"/markdown", "/me", "/metrics", "/mouse", "/pex", "/ping", "/proxy", "/purge", "/qr", "/remove", "/search", "/send", "/sendfile",
 	"/setmeta", "/safety", "/status", "/switch", "/timer", "/unblock", "/verify", "/whois"}

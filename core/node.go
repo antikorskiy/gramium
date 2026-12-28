@@ -98,7 +98,17 @@ type Config struct {
 	Version  string // build version told to contacts; empty keeps the stored one
 	OnEvent  func(Event)
 	Auth     *AuthManager // optional; reuse one that already holds the lock
+	// ReadOnly runs a viewing session: nothing is sent, received or saved, and nothing can be changed.
+	ReadOnly bool
 }
+
+// ErrReadOnly is returned by every operation that would send or change data in a read-only session.
+var ErrReadOnly = errors.New("read-only session: nothing can be sent or changed (restart without -readonly)")
+
+func (n *Node) readOnly() bool { return n.Cfg != nil && n.Cfg.ReadOnly }
+
+// ReadOnly reports whether this is a read-only session.
+func (n *Node) ReadOnly() bool { return n.readOnly() }
 
 type Node struct {
 	ctx    context.Context
@@ -151,6 +161,7 @@ type Node struct {
 	groupLimit safe.RateLimiter
 
 	groupMu    sync.Mutex
+	joinKeys   sync.Map                 // gid -> crypto.PrivKey: pseudonym offered while joining
 	groups     map[string]*grouplog.Log // loaded on first use
 	groupWake  chan struct{}
 	totalLimit safe.RateLimiter
@@ -162,6 +173,7 @@ func NewNode(cfg *Config, password string) (_ *Node, err error) {
 	if am == nil {
 		am = NewAuthManager(cfg.DBPath)
 	}
+	am.ReadOnly = cfg.ReadOnly
 	db, meta, err := am.OpenDatabase(password)
 	if err != nil {
 		return nil, fmt.Errorf("authentication error: %w", err)
@@ -270,7 +282,22 @@ func (n *Node) Start() error {
 	if !n.begin() {
 		return errors.New("node is stopped")
 	}
+	if n.readOnly() {
+		n.wg.Done() // nothing runs in a read-only session: no retries, no sync, no expiry
+		return nil
+	}
 	go n.outboxLoop()
+	if n.begin() {
+		go func() {
+			defer n.wg.Done()
+			// Identity move records go out soon after a restart that completed a rotation.
+			select {
+			case <-time.After(5 * time.Second):
+				n.flushMoves()
+			case <-n.ctx.Done():
+			}
+		}()
+	}
 	if n.begin() {
 		go n.expiryLoop()
 	}
@@ -348,6 +375,7 @@ func (n *Node) loadOrGenerateKeys() error {
 		return fmt.Errorf("failed to read private key: %w", err)
 	}
 	if data != nil {
+		data = n.adoptNextKey(data) // a rotation prepared with /rotate takes effect now
 		if n.PrivKey, err = crypto.UnmarshalPrivateKey(data); err != nil {
 			return fmt.Errorf("failed to parse private key: %w", err)
 		}
@@ -414,10 +442,19 @@ func (n *Node) startNetwork(mode string, dial safe.DialFunc, private bool) (host
 		return nil, nil, err
 	}
 	close(ready)
-	h.SetStreamHandler(protocolID, n.handleStream)
-	h.SetStreamHandler(fileProtocol, n.handleFile)
-	h.SetStreamHandler(mailboxProtocol, n.handleMailbox)
-	h.SetStreamHandler(groupProtocol, n.handleGroup)
+	if n.readOnly() {
+		// Peers retry later: no message, file, mailbox or group data is received.
+		refuse := func(s network.Stream) { s.Reset() }
+		h.SetStreamHandler(protocolID, refuse)
+		h.SetStreamHandler(fileProtocol, refuse)
+		h.SetStreamHandler(mailboxProtocol, refuse)
+		h.SetStreamHandler(groupProtocol, refuse)
+	} else {
+		h.SetStreamHandler(protocolID, n.handleStream)
+		h.SetStreamHandler(fileProtocol, n.handleFile)
+		h.SetStreamHandler(mailboxProtocol, n.handleMailbox)
+		h.SetStreamHandler(groupProtocol, n.handleGroup)
+	}
 	h.SetStreamHandler(extProtocol, func(s network.Stream) { s.Reset() })
 
 	kad, err := dht.New(h, dhtOpts...)
@@ -593,6 +630,9 @@ func (n *Node) restart(mode, proxyURL string, private bool) error {
 
 // SwitchMode restarts networking in another mode.
 func (n *Node) SwitchMode(mode string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	n.switchMu.Lock()
 	defer n.switchMu.Unlock()
 	if mode == n.Mode() {
@@ -603,6 +643,9 @@ func (n *Node) SwitchMode(mode string) error {
 
 // SetProxy applies a proxy at once and saves it in the encrypted database. Empty removes it.
 func (n *Node) SetProxy(raw string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	n.switchMu.Lock()
 	defer n.switchMu.Unlock()
 	if err := n.restart(n.Mode(), raw, !n.PublicBootstrap()); err != nil {
@@ -620,6 +663,9 @@ func (n *Node) PublicBootstrap() bool {
 
 // SetPublicBootstrap turns the public network on or off, restarting at once.
 func (n *Node) SetPublicBootstrap(on bool) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	n.switchMu.Lock()
 	defer n.switchMu.Unlock()
 	if err := n.restart(n.Mode(), n.Proxy(), !on); err != nil {
@@ -748,6 +794,9 @@ func (n *Node) ListBootstrapPeers() ([]string, error) {
 }
 
 func (n *Node) AddBootstrapPeer(addr string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	if _, err := peer.AddrInfoFromString(addr); err != nil {
 		return fmt.Errorf("invalid multiaddress: %w", err)
 	}
@@ -758,6 +807,9 @@ func (n *Node) AddBootstrapPeer(addr string) error {
 }
 
 func (n *Node) RemoveBootstrapPeer(addr string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	res, err := n.DB.Exec("DELETE FROM bootstrap_peers WHERE address = ?", addr)
 	if err != nil {
 		return err
@@ -787,6 +839,9 @@ func (n *Node) GetMyMeta() *PeerMeta {
 
 // SetProfile changes one profile field and saves it.
 func (n *Node) SetProfile(key, value string) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	limits := map[string]int{"username": 64, "display_name": 64, "bio": 500, "status": 64}
 	limit, ok := limits[key]
 	if !ok {

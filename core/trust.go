@@ -92,6 +92,9 @@ func (n *Node) Padding() int {
 
 // SetPadding picks 1, 4 or 16 KiB. It applies to new connections.
 func (n *Node) SetPadding(kib int) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	if kib != 1 && kib != 4 && kib != 16 {
 		return fmt.Errorf("padding must be 1, 4 or 16 (KiB)")
 	}
@@ -102,6 +105,9 @@ func (n *Node) SetPadding(kib int) error {
 func (n *Node) MinimalMeta() bool { return n.setting("meta_minimal") == "on" }
 
 func (n *Node) SetMinimalMeta(on bool) error {
+	if n.readOnly() {
+		return ErrReadOnly
+	}
 	value := "off"
 	if on {
 		value = "on"
